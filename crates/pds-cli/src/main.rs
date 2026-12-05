@@ -82,11 +82,21 @@ fn cmd_sync(args: &[String]) -> Result<ExitCode, String> {
     let cancel = Cancel::new();
     stop_on_signals(&cancel);
     let result = engine::run(&config, &paths::state_dir(), only.as_deref(), force, true, &cancel, &log);
-    Ok(if result.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(if result.stopped() {
+        ExitCode::from(engine::STOPPED_EXIT)
+    } else if result.success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn cmd_mark_result() -> ExitCode {
-    // systemd sets these for ExecStopPost
+    // systemd sets these for ExecStopPost; a run that was asked to stop has
+    // already left its folders as they should be
+    if std::env::var("EXIT_STATUS").as_deref() == Ok(&engine::STOPPED_EXIT.to_string()) {
+        return ExitCode::SUCCESS;
+    }
     let good = std::env::var("SERVICE_RESULT").as_deref() == Ok("success")
         && matches!(std::env::var("EXIT_STATUS").as_deref(), Ok("0") | Err(_));
     engine::mark_result(&Config::load(), &paths::state_dir(), good, true);
@@ -162,12 +172,15 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
     } else {
         println!("Background timer: off (turn it on with: proton-drive-sync timer on).");
     }
+    let history = history::load(&state_dir);
+    let stopped = history.last().is_some_and(|last| last.stopped);
     for (pair, info) in config.pairs.iter().zip(&pairs) {
         println!();
         println!("{} ↔ {}{}", paths::display_path(&pair.local_path()), pair.remote, if pair.enabled { "" } else { "  (disabled)" });
         let status = match info["status"].as_str() {
             Some("synced") => "up to date",
             Some("syncing") if running => "syncing",
+            Some("syncing") if stopped => "stopped; the next sync goes on from there",
             Some("syncing") => "interrupted",
             Some("failed") => "last sync failed",
             Some("paused") => "paused",
@@ -182,7 +195,7 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
             println!("  an interrupted download will be checked at the start of the next sync");
         }
     }
-    if let Some(last) = history::load(&state_dir).last() {
+    if let Some(last) = history.last() {
         println!();
         println!("Last run ({}): {}", local_time(last.finished), last.summary());
         for error in last.errors.iter().take(5) {

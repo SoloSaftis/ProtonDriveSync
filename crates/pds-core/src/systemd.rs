@@ -26,6 +26,8 @@ fn quote(path: &Path) -> String {
 
 pub fn service_unit(exe: &Path) -> String {
     let exe = quote(exe);
+    // a run that was asked to stop is not a failed service
+    let stopped = crate::engine::STOPPED_EXIT;
     format!(
         "[Unit]\n\
          Description=Sync local folders with Proton Drive\n\
@@ -36,6 +38,7 @@ pub fn service_unit(exe: &Path) -> String {
          Type=oneshot\n\
          ExecStart={exe} sync\n\
          ExecStopPost={exe} mark-result\n\
+         SuccessExitStatus={stopped}\n\
          Nice=10\n\
          IOSchedulingClass=idle\n"
     )
@@ -188,6 +191,7 @@ mod tests {
         let service = service_unit(Path::new("/home/me/.local/bin/proton-drive-sync"));
         assert!(service.contains("\nExecStart=/home/me/.local/bin/proton-drive-sync sync\n"));
         assert!(service.contains("\nExecStopPost=/home/me/.local/bin/proton-drive-sync mark-result\n"));
+        assert!(service.contains("\nSuccessExitStatus=3\n"));
         assert!(service.contains("Type=oneshot") && service.ends_with("IOSchedulingClass=idle\n"));
         assert!(!service.contains("[Install]"), "the service is started by the timer only");
         let timer = timer_unit(45);

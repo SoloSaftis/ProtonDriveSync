@@ -92,7 +92,13 @@ pub struct PairOutcome {
     pub uploaded: u32,
     pub errors: Vec<String>,
     pub auth_expired: bool,
+    /// Asked to stop before it finished (not an error).
+    pub stopped: bool,
 }
+
+/// Exit status of `proton-drive-sync sync` when it was asked to stop before
+/// it finished: not a failure, so the service's clean-up leaves the status.
+pub const STOPPED_EXIT: u8 = 3;
 
 #[derive(Debug)]
 pub enum RunResult {
@@ -110,6 +116,11 @@ impl RunResult {
             RunResult::Done(outcomes) => outcomes.iter().all(|o| o.ok),
             _ => true,
         }
+    }
+
+    /// True if the run was asked to stop before it finished.
+    pub fn stopped(&self) -> bool {
+        matches!(self, RunResult::Done(outcomes) if outcomes.iter().any(|o| o.stopped))
     }
 }
 
@@ -1196,12 +1207,22 @@ impl PairRun<'_> {
 
         let ok = match self.sync(first_run) {
             Ok(clean) => clean && self.outcome.errors.is_empty(),
+            Err(CliError::Cancelled) => false,
             Err(err) => {
                 self.outcome.auth_expired |= err == CliError::NotLoggedIn;
                 self.error(err.to_string());
                 false
             }
         };
+        // Asked to stop: not a failure. The folder stays "syncing" (what is
+        // not on Drive yet shows as waiting) until the next run goes on, or
+        // "paused" when syncing was paused (`stop_runs` marks it).
+        self.outcome.stopped = !ok && self.engine.cancel.is_cancelled();
+        if self.outcome.stopped {
+            self.log("  stopped before it finished; the next sync goes on from here");
+            self.outcome.ok = false;
+            return self.outcome;
+        }
         let scan_time = self.scan_time.filter(|_| ok);
         if let Some(scan_time) = scan_time {
             let secs = util::nanos(scan_time) / 1_000_000_000;
@@ -1422,6 +1443,7 @@ pub fn run(
             downloaded: outcomes.iter().map(|o| o.downloaded).sum(),
             uploaded: outcomes.iter().map(|o| o.uploaded).sum(),
             errors: errors.clone(),
+            stopped: outcomes.iter().any(|o| o.stopped),
         },
     );
     if ok {

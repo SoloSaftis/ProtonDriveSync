@@ -55,7 +55,13 @@ fn diagnostics(cli_version: &str) -> String {
     let mut runs = history::load(&paths::state_dir());
     runs.reverse();
     for entry in runs.iter().take(5) {
-        text.push_str(&format!("\n{} {}: {}", common::local_time(entry.finished), if entry.ok { "ok" } else { "FAILED" }, entry.summary()));
+        text.push_str(&format!("\n{} {}: {}", common::local_time(entry.finished), if entry.ok {
+            "ok"
+        } else if entry.stopped {
+            "stopped"
+        } else {
+            "FAILED"
+        }, entry.summary()));
         for error in entry.errors.iter().take(5) {
             text.push_str(&format!("\n    {}", error.lines().next().unwrap_or("")));
         }

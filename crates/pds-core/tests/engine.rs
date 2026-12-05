@@ -451,6 +451,38 @@ fn stopping_marks_folders_paused_until_the_next_run() {
 }
 
 #[test]
+fn a_stopped_run_is_not_a_failure() {
+    let w = World::new("stopped");
+    World::put(w.remote("Docs/a.txt"), "a");
+    w.ctl("slow", "30");
+    let cancel = Cancel::new();
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|s| {
+        let stopper = cancel.clone();
+        s.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            stopper.cancel();
+        });
+        let log = |msg: &str| w.log.lock().unwrap().push(msg.to_string());
+        engine::run(&w.config, &w.state(), None, false, false, &cancel, &log)
+    });
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "the transfer was stopped at once");
+    assert!(result.stopped() && !result.success());
+    let RunResult::Done(outcomes) = result else { panic!() };
+    assert!(outcomes[0].stopped && outcomes[0].errors.is_empty(), "{:?}", outcomes[0]);
+    assert!(w.log_text().contains("stopped before it finished"), "{}", w.log_text());
+    assert_eq!(w.status(), "syncing", "not failed: the next sync goes on");
+    let last = history::load(&w.state()).pop().unwrap();
+    assert!(last.stopped && !last.ok && last.errors.is_empty(), "{last:?}");
+    assert_eq!(last.summary(), "Stopped before it finished");
+
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    { let o = w.run_one(); assert!(o.ok && !o.stopped, "{o:?}\n{}", w.log_text()); }
+    assert_eq!(World::read(w.local("Docs/a.txt")), "a");
+    assert_eq!(w.status(), "synced");
+}
+
+#[test]
 fn a_new_pair_creates_its_drive_folder() {
     let mut w = World::new("mkdir");
     World::put(w.local("notes.txt"), "n");

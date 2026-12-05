@@ -26,6 +26,33 @@ pub fn plugin_installed() -> bool {
         || paths::home().join(".local/lib/qt6/plugins/kf6/overlayicon/protondrivesync.so").exists()
 }
 
+/// File name of the Dolphin overlay plugin.
+const PLUGIN_FILE: &str = "protondrivesync.so";
+
+/// Whether a process's memory map (`/proc/PID/maps`) holds a copy of the
+/// emblem plugin whose file has since been replaced: an update installed a
+/// new plugin while that process was open.
+fn maps_replaced_plugin(maps: &str) -> bool {
+    maps.lines().any(|line| {
+        line.split_once('/').is_some_and(|(_, path)| {
+            path.strip_suffix(" (deleted)").is_some_and(|p| p.ends_with(&format!("/{PLUGIN_FILE}")))
+        })
+    })
+}
+
+/// How many Dolphin windows (processes) still use an older copy of the
+/// emblem plugin. They keep showing its older emblems until Dolphin is
+/// closed and opened again (a plugin is loaded once per process).
+pub fn dolphins_with_old_plugin() -> usize {
+    let Ok(entries) = fs::read_dir("/proc") else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+        .filter(|e| fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == "dolphin"))
+        .filter(|e| fs::read_to_string(e.path().join("maps")).is_ok_and(|m| maps_replaced_plugin(&m)))
+        .count()
+}
+
 pub fn status_icon(state: State) -> PathBuf {
     paths::data_dir().join("icons").join(format!("{}.png", state.as_str()))
 }
@@ -157,6 +184,19 @@ pub fn show_status(local: &Path, state: State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dolphin_with_an_older_plugin_is_found() {
+        let now = "7f1a2c000000-7f1a2c010000 r--p 00000000 00:1f 4242   /usr/lib/qt6/plugins/kf6/overlayicon/protondrivesync.so\n";
+        let old = "7f1a2c000000-7f1a2c010000 r--p 00000000 00:1f 4242   /usr/lib/qt6/plugins/kf6/overlayicon/protondrivesync.so (deleted)\n";
+        let other = "7f1a2c000000-7f1a2c010000 r--p 00000000 00:1f 77     /usr/lib/libother.so (deleted)\n7f1a2d000000-7f1a2d001000 rw-p 00000000 00:00 0 [heap]\n";
+        assert!(!maps_replaced_plugin(now));
+        assert!(maps_replaced_plugin(&format!("{other}{old}")));
+        assert!(!maps_replaced_plugin(other));
+        assert!(!maps_replaced_plugin(""));
+        // a test process is no Dolphin
+        let _ = dolphins_with_old_plugin();
+    }
 
     #[test]
     fn uris() {

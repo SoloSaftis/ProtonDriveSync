@@ -25,6 +25,10 @@ thread_local! {
 /// Said when syncing has been paused.
 pub const PAUSED_TEXT: &str = "Syncing is paused. Click Resume sync to sync again.";
 
+/// Shown while Dolphin windows opened before an update of the emblem plugin are open.
+pub const DOLPHIN_NOTICE: &str = "Dolphin windows that were open while Proton Drive was updated still use the \
+     older emblems, so their green marks can be wrong. Close every Dolphin window and open Dolphin again.";
+
 /// Files listed on the Activity page (the newest of `recent.json`).
 const RECENT_SHOWN: usize = 200;
 
@@ -55,6 +59,8 @@ struct Snapshot {
     recent_changed: Option<i128>,
     /// The answer to "is everything synced?", worked out in the background.
     verdict: Option<Verdict>,
+    /// Dolphin windows still showing an older emblem plugin's marks.
+    old_dolphins: usize,
 }
 
 impl Snapshot {
@@ -88,7 +94,13 @@ impl Snapshot {
             history,
             recent_changed: util::mtime_nanos(&state_dir.join("recent.json")),
             verdict: None,
+            old_dolphins: 0,
         }
+    }
+
+    /// The last run was asked to stop before it finished (not a failure).
+    fn last_stopped(&self) -> bool {
+        self.history.first().is_some_and(|last| last.stopped)
     }
 
     /// (`synced` | `syncing` | `failed` | `paused`, headline): the run's state
@@ -121,8 +133,15 @@ impl Snapshot {
         } else if enabled().any(|p| p.status.as_deref() == Some("paused")) {
             // resumed; the run has not reached these folders yet
             ("syncing", "Starting…")
-        } else if enabled().any(|p| matches!(p.status.as_deref(), Some("failed") | Some("syncing"))) {
+        } else if enabled().any(|p| p.status.as_deref() == Some("failed")) {
             ("failed", "Sync failed")
+        } else if enabled().any(|p| p.status.as_deref() == Some("syncing")) {
+            // left as syncing by a run that ended early: stopped on request, or killed
+            if self.last_stopped() {
+                ("syncing", "Stopped; the next sync goes on from there")
+            } else {
+                ("failed", "Sync failed")
+            }
         } else if enabled().all(|p| p.status.as_deref() == Some("synced")) {
             ("synced", "Synced")
         } else {
@@ -187,12 +206,13 @@ impl Snapshot {
     }
 }
 
-fn pair_subtitle(pair: &PairView, running: bool, paused: bool) -> String {
+fn pair_subtitle(pair: &PairView, running: bool, paused: bool, stopped: bool) -> String {
     let state = match pair.status.as_deref() {
         _ if !pair.enabled => "not synced (turned off)",
         _ if paused && !running => "syncing paused",
         Some("synced") => "up to date",
         Some("syncing") if running => "syncing",
+        Some("syncing") if stopped => "stopped; the next sync goes on from there",
         Some("syncing") => "interrupted",
         Some("failed") => "last sync failed",
         Some("paused") => "syncing paused",
@@ -279,6 +299,7 @@ struct Inner {
     pause: gtk::Button,
     problems: gtk::Box,
     problems_text: gtk::Label,
+    dolphin_notice: gtk::Box,
     files: gtk::ListBox,
     files_stack: gtk::Stack,
     columns: Columns,
@@ -296,6 +317,7 @@ struct Inner {
     tray: RefCell<Option<TrayHandle>>,
     // the verdict, worked out off the GUI thread
     verdict: RefCell<Option<Verdict>>,
+    old_dolphins: Cell<usize>,
     checking: Cell<bool>,
     checked: Cell<Option<std::time::Instant>>,
 }
@@ -337,6 +359,19 @@ impl SyncPage {
         problems.append(&gtk::Label::builder().label("Sync errors").xalign(0.0).css_classes(["heading"]).build());
         problems.append(&problems_text);
 
+        // a plugin is loaded once per process: Dolphin windows opened before an
+        // update keep showing the older emblems
+        let dolphin_notice = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).visible(false).css_classes(["pd-notice"]).build();
+        dolphin_notice.append(&gtk::Label::builder().label("Dolphin shows old sync marks").xalign(0.0).css_classes(["heading"]).build());
+        dolphin_notice.append(
+            &gtk::Label::builder()
+                .label(DOLPHIN_NOTICE)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .build(),
+        );
+
         // --- Activity: the files
         let columns = Columns {
             folder: gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal),
@@ -374,6 +409,7 @@ impl SyncPage {
         activity.append(&header);
         activity.append(&progress);
         activity.append(&problems);
+        activity.append(&dolphin_notice);
         let table = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(true).build();
         table.append(&head);
         table.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -425,6 +461,7 @@ impl SyncPage {
             pause,
             problems,
             problems_text,
+            dolphin_notice,
             files,
             files_stack,
             columns,
@@ -439,6 +476,7 @@ impl SyncPage {
             shown: RefCell::new(None),
             tray: RefCell::new(None),
             verdict: RefCell::new(None),
+            old_dolphins: Cell::new(0),
             checking: Cell::new(false),
             checked: Cell::new(None),
         }));
@@ -529,6 +567,7 @@ impl SyncPage {
         let mut snapshot = Snapshot::read(&inner.ctx);
         self.check_verdict(&snapshot);
         snapshot.verdict = inner.verdict.borrow().clone();
+        snapshot.old_dolphins = inner.old_dolphins.get();
         if !redraw_times && inner.shown.borrow().as_ref() == Some(&snapshot) {
             return;
         }
@@ -567,6 +606,7 @@ impl SyncPage {
         };
         inner.problems.set_visible(!errors.is_empty());
         inner.problems_text.set_label(&errors.iter().map(|e| e.lines().next().unwrap_or("")).collect::<Vec<_>>().join("\n"));
+        inner.dolphin_notice.set_visible(snapshot.old_dolphins > 0);
 
         let old = inner.shown.borrow().clone();
         if redraw_times || old.as_ref().is_none_or(|o| o.recent_changed != snapshot.recent_changed) {
@@ -599,14 +639,18 @@ impl SyncPage {
         let config = inner.ctx.config.borrow().clone();
         let page = self.clone();
         common::run_bg(
-            move || pds_core::verdict::check(&config, &paths::state_dir(), util::now_secs()),
-            move |verdict| {
+            move || {
+                let verdict = pds_core::verdict::check(&config, &paths::state_dir(), util::now_secs());
+                (verdict, pds_core::desktop::dolphins_with_old_plugin())
+            },
+            move |(verdict, old_dolphins)| {
                 let inner = &page.0;
                 inner.checking.set(false);
                 inner.checked.set(Some(std::time::Instant::now()));
                 let new = Some(verdict);
-                if *inner.verdict.borrow() != new {
+                if *inner.verdict.borrow() != new || inner.old_dolphins.get() != old_dolphins {
                     *inner.verdict.borrow_mut() = new;
+                    inner.old_dolphins.set(old_dolphins);
                     request_refresh();
                 }
             },
@@ -634,12 +678,12 @@ impl SyncPage {
         for pair in &snapshot.pairs {
             let row = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(&paths::display_path(&pair.local)))
-                .subtitle(glib::markup_escape_text(&pair_subtitle(pair, snapshot.running, snapshot.paused)))
+                .subtitle(glib::markup_escape_text(&pair_subtitle(pair, snapshot.running, snapshot.paused, snapshot.last_stopped())))
                 .build();
             let icon = match pair.status.as_deref() {
                 _ if !pair.enabled => "media-playback-pause-symbolic".to_string(),
                 _ if snapshot.paused && !snapshot.running => "emblem-protonsync-paused".to_string(),
-                Some("syncing") if !snapshot.running => "emblem-protonsync-failed".to_string(),
+                Some("syncing") if !snapshot.running && !snapshot.last_stopped() => "emblem-protonsync-failed".to_string(),
                 Some(status @ ("synced" | "syncing" | "failed" | "paused")) => format!("emblem-protonsync-{status}"),
                 _ => "emblem-protonsync-syncing".to_string(),
             };
@@ -671,7 +715,13 @@ impl SyncPage {
                 .subtitle(glib::markup_escape_text(&subtitle))
                 .subtitle_lines(4)
                 .build();
-            let icon = if entry.ok { "emblem-protonsync-synced" } else { "emblem-protonsync-failed" };
+            let icon = if entry.ok {
+                "emblem-protonsync-synced"
+            } else if entry.stopped {
+                "emblem-protonsync-paused"
+            } else {
+                "emblem-protonsync-failed"
+            };
             row.add_prefix(&gtk::Image::builder().icon_name(icon).pixel_size(16).build());
             inner.history_group.add(&row);
             rows.push((inner.history_group.clone(), row));

@@ -23,29 +23,52 @@ pub struct Entry {
     /// Local files sent.
     pub uploaded: u32,
     pub errors: Vec<String>,
+    /// The run was asked to stop (Pause sync, Quit, logging out, an update)
+    /// before it finished. Not a failure: the next run goes on from there.
+    pub stopped: bool,
 }
+
+/// What versions before `stopped` recorded as the error of a stopped run.
+const OLD_STOP_ERROR: &str = "Cancelled";
 
 impl Entry {
     /// One line for the activity list, e.g. `2 down, 14 up` or `Failed: …`.
     pub fn summary(&self) -> String {
+        let first_error = || self.errors.first().map(|e| util::truncate(e.lines().next().unwrap_or(""), 160));
         if self.ok {
             match (self.downloaded, self.uploaded) {
                 (0, 0) => "Everything was already up to date".to_string(),
                 (down, up) => format!("{down} Drive item(s) checked for new files, {up} local file(s) uploaded"),
             }
+        } else if self.stopped {
+            match first_error() {
+                Some(first) => format!("Stopped before it finished, after an error: {first}"),
+                None => "Stopped before it finished".to_string(),
+            }
         } else {
-            match self.errors.first() {
-                Some(first) => format!("Failed: {}", util::truncate(first.lines().next().unwrap_or(""), 160)),
+            match first_error() {
+                Some(first) => format!("Failed: {first}"),
                 None => "Failed".to_string(),
             }
         }
+    }
+
+    /// An entry written before stopped runs were told apart: its "Cancelled"
+    /// error means it was stopped.
+    fn tidy(mut self) -> Entry {
+        if !self.ok && self.errors.iter().any(|e| e == OLD_STOP_ERROR) {
+            self.errors.retain(|e| e != OLD_STOP_ERROR);
+            self.stopped = true;
+        }
+        self
     }
 }
 
 pub fn load(state_dir: &Path) -> Vec<Entry> {
     fs::read_to_string(state_dir.join("history.json"))
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|text| serde_json::from_str::<Vec<Entry>>(&text).ok())
+        .map(|entries| entries.into_iter().map(Entry::tidy).collect())
         .unwrap_or_default()
 }
 
@@ -92,5 +115,34 @@ mod tests {
         assert_eq!(e.summary(), "Failed");
         e.errors = vec!["download Work: boom\nmore".into()];
         assert_eq!(e.summary(), "Failed: download Work: boom");
+        e.stopped = true;
+        assert_eq!(e.summary(), "Stopped before it finished, after an error: download Work: boom");
+        e.errors.clear();
+        assert_eq!(e.summary(), "Stopped before it finished");
+    }
+
+    #[test]
+    fn older_entries_of_stopped_runs_are_not_failures() {
+        let dir = util::test_dir("history-old");
+        fs::write(
+            dir.join("history.json"),
+            r#"[{"finished":1,"ok":false,"errors":["Cancelled"]},
+                {"finished":2,"ok":false,"errors":["upload A: Failed: 1 items","Cancelled"]},
+                {"finished":3,"ok":false,"errors":["download B: boom"]},
+                {"finished":4,"ok":true}]"#,
+        )
+        .unwrap();
+        let entries = load(&dir);
+        let seen: Vec<(bool, String)> = entries.iter().map(|e| (e.stopped, e.summary())).collect();
+        assert_eq!(
+            seen,
+            [
+                (true, "Stopped before it finished".to_string()),
+                (true, "Stopped before it finished, after an error: upload A: Failed: 1 items".to_string()),
+                (false, "Failed: download B: boom".to_string()),
+                (false, "Everything was already up to date".to_string()),
+            ]
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

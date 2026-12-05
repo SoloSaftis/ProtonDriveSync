@@ -168,6 +168,10 @@ you open the app again and click **Resume sync**.
 | ⚪ Paused | Syncing is paused. |
 | 🔴 Sync failed | The last sync had a problem; the Activity page says what. |
 
+Pausing (or quitting, logging out, an update) stops a sync before it
+finishes. That is not an error: **Recent runs** says "Stopped before it
+finished", and the next sync goes on from there.
+
 **On KDE Plasma**, Dolphin shows the state on the synced folder, on every
 file and folder in it (with the plugin), and on its entry in **Places** if you have one.
 **On GNOME**, Files (Nautilus) has no way for other apps to add emblems, so
@@ -270,6 +274,12 @@ window and sign in again; nothing is lost.
 
 **There are no emblems in Dolphin.** Run the `sudo install …` line the
 installer printed, then close and reopen Dolphin (`kquitapp6 dolphin`).
+
+**Dolphin shows green, but the window says it is not synced yet.** Dolphin
+loads the emblem plugin once, when it opens: windows that were open while the
+app was updated keep the older plugin's rules, which could show folders green
+too early. The Activity page then says "Dolphin shows old sync marks". Close
+every Dolphin window and open Dolphin again; the marks then match the window.
 
 **Something failed.** The Activity page lists the errors. **Help → Copy
 diagnostic info** copies the versions and the last runs (no account details)
