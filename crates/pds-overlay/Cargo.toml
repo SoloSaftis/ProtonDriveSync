@@ -1,0 +1,13 @@
+[package]
+name = "pds-overlay"
+description = "C interface to pds-status for the Dolphin overlay-icon plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+pds-status.workspace = true

@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/pds-status", "crates/pds-overlay", "crates/pds-core", "crates/pds-cli", "crates/pds-gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+pds-status = { path = "crates/pds-status" }
+pds-core = { path = "crates/pds-core" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+sha1 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+glob = "0.3"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "debuginfo"

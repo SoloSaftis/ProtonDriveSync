@@ -1,0 +1,199 @@
+//! The Settings page.
+
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::gio;
+
+use pds_core::cli::{self, CliError};
+use pds_core::config::{INTERVAL_MINUTES_MAX, INTERVAL_MINUTES_MIN};
+use pds_core::{paths, systemd};
+
+use crate::common::{self, run_bg, Auth, Ctx};
+use crate::{actions, signin};
+
+/// Rewrites the timer after a change, if the background sync is on.
+fn apply_timer(ctx: &Ctx, enabled: bool) {
+    let interval = ctx.config.borrow().interval_minutes;
+    let result = if enabled { systemd::install_units(&actions::sync_program(), interval) } else { systemd::remove_units() };
+    if let Err(e) = result {
+        ctx.toast(&format!("systemd: {e}"));
+    }
+}
+
+/// The Settings page.
+pub fn page(ctx: &Rc<Ctx>) -> adw::PreferencesPage {
+    let config = ctx.config.borrow().clone();
+    let page = adw::PreferencesPage::new();
+
+    // --- background sync
+    let background = adw::PreferencesGroup::builder().title("Background sync").build();
+    let have_systemd = systemd::available();
+    let timer_row = adw::SwitchRow::builder()
+        .title("Sync in the background")
+        .subtitle(if have_systemd {
+            "A systemd user timer runs the sync, also when this window is closed."
+        } else {
+            "Not available: no systemd user session was found."
+        })
+        .active(systemd::timer_enabled())
+        .sensitive(have_systemd)
+        .build();
+    let interval_row = adw::SpinRow::with_range(INTERVAL_MINUTES_MIN as f64, INTERVAL_MINUTES_MAX as f64, 5.0);
+    interval_row.set_title("Minutes between runs");
+    interval_row.set_value(config.interval_minutes as f64);
+    let notify_row = adw::SwitchRow::builder().title("Notify me when a sync fails").active(config.notifications).build();
+    let autostart_row = adw::SwitchRow::builder()
+        .title("Show the tray icon when I log in")
+        .active(systemd::autostart_file().exists())
+        .build();
+    for row in [timer_row.upcast_ref::<gtk::Widget>(), interval_row.upcast_ref(), notify_row.upcast_ref(), autostart_row.upcast_ref()] {
+        background.add(row);
+    }
+    {
+        let ctx = ctx.clone();
+        timer_row.connect_active_notify(move |row| {
+            if row.is_active() != systemd::timer_enabled() {
+                apply_timer(&ctx, row.is_active());
+                if row.is_active() != systemd::timer_enabled() {
+                    row.set_active(!row.is_active()); // it did not work; show the truth
+                }
+            }
+        });
+    }
+    {
+        let (ctx, timer_row) = (ctx.clone(), timer_row.clone());
+        interval_row.connect_value_notify(move |row| {
+            let minutes = row.value() as u32;
+            if ctx.config.borrow().interval_minutes != minutes {
+                ctx.update_config(|c| c.interval_minutes = minutes);
+                if timer_row.is_active() {
+                    apply_timer(&ctx, true);
+                }
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        notify_row.connect_active_notify(move |row| {
+            let on = row.is_active();
+            ctx.update_config(|c| c.notifications = on);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        autostart_row.connect_active_notify(move |row| {
+            let exe = std::env::current_exe().unwrap_or_else(|_| "proton-drive-sync-gui".into());
+            if let Err(e) = systemd::set_autostart(&exe, row.is_active()) {
+                ctx.toast(&format!("Could not change autostart: {e}"));
+            }
+        });
+    }
+    page.add(&background);
+
+    // --- account and CLI
+    let account = adw::PreferencesGroup::builder()
+        .title("Proton Drive")
+        .description("Everything goes through Proton's official proton-drive program, which also keeps your login in the system keyring.")
+        .build();
+    let account_row = adw::ActionRow::builder().title("Account").subtitle("Reading the session…").build();
+    let sign_out = gtk::Button::builder().label("Sign out").valign(gtk::Align::Center).visible(false).build();
+    account_row.add_suffix(&sign_out);
+    let version_row = adw::ActionRow::builder().title("Official CLI").subtitle("Reading the version…").build();
+    let get_cli = gtk::Button::builder().label("Download page").valign(gtk::Align::Center).visible(false).build();
+    get_cli.connect_clicked(|_| common::open_uri(cli::CLI_DOWNLOAD_URL));
+    version_row.add_suffix(&get_cli);
+    let path_row = adw::EntryRow::builder()
+        .title("Path of proton-drive (empty: find it automatically)")
+        .text(config.cli_path.as_str())
+        .show_apply_button(true)
+        .build();
+    let downloads_row = adw::ActionRow::builder()
+        .title("Download folder")
+        .subtitle(paths::display_path(&paths::expand_tilde(&config.download_folder)))
+        .build();
+    let choose = gtk::Button::builder().label("Choose…").valign(gtk::Align::Center).build();
+    downloads_row.add_suffix(&choose);
+    for row in [account_row.upcast_ref::<gtk::Widget>(), version_row.upcast_ref(), path_row.upcast_ref(), downloads_row.upcast_ref()] {
+        account.add(row);
+    }
+    page.add(&account);
+
+    {
+        let (account_row, sign_out) = (account_row.clone(), sign_out.clone());
+        ctx.on_auth(move |auth| {
+            let (text, signed_in) = match auth {
+                Auth::Checking => ("Reading the session…".to_string(), false),
+                Auth::SignedOut => ("Not signed in".to_string(), false),
+                Auth::SignedIn(Some(email)) => (email.clone(), true),
+                Auth::SignedIn(None) => ("Signed in".to_string(), true),
+                Auth::Unknown(why) => (why.clone(), false),
+            };
+            account_row.set_subtitle(&gtk::glib::markup_escape_text(&text));
+            sign_out.set_visible(signed_in);
+        });
+    }
+    let load_account = {
+        let (ctx, version_row, get_cli) = (ctx.clone(), version_row.clone(), get_cli.clone());
+        Rc::new(move || {
+            let found = ctx.cli();
+            let (version_row, get_cli) = (version_row.clone(), get_cli.clone());
+            run_bg(
+                move || {
+                    let cli = found?;
+                    Ok::<_, CliError>((cli.binary.clone(), cli.version_info()))
+                },
+                move |result| match result {
+                    Err(err) => {
+                        version_row.set_subtitle(&err.to_string());
+                        get_cli.set_visible(true);
+                    }
+                    Ok((binary, version)) => {
+                        let version_text = match &version {
+                            Ok(info) => format!("{} · {}", info.summary(), paths::display_path(&binary)),
+                            Err(err) => err.to_string(),
+                        };
+                        version_row.set_subtitle(&gtk::glib::markup_escape_text(&version_text));
+                        get_cli.set_visible(version.is_ok_and(|v| v.update_available()));
+                    }
+                },
+            );
+        })
+    };
+    load_account();
+    {
+        let ctx = ctx.clone();
+        sign_out.connect_clicked(move |_| signin::sign_out(&ctx));
+    }
+    {
+        let (ctx, load_account) = (ctx.clone(), load_account.clone());
+        path_row.connect_apply(move |row| {
+            let text = row.text().trim().to_string();
+            if !text.is_empty() && !paths::expand_tilde(&text).is_file() {
+                ctx.toast("There is no file at that path. Nothing was changed.");
+                return;
+            }
+            ctx.update_config(|c| c.cli_path = text);
+            load_account();
+            ctx.check_auth();
+        });
+    }
+    {
+        let (ctx, downloads_row) = (ctx.clone(), downloads_row.clone());
+        choose.connect_clicked(move |_| {
+            let (ctx2, downloads_row) = (ctx.clone(), downloads_row.clone());
+            gtk::FileDialog::builder().title("Download folder").build().select_folder(
+                Some(&ctx.window),
+                gio::Cancellable::NONE,
+                move |result| {
+                    if let Some(path) = result.ok().and_then(|file| file.path()) {
+                        downloads_row.set_subtitle(&paths::display_path(&path));
+                        ctx2.update_config(|c| c.download_folder = path.display().to_string());
+                    }
+                },
+            );
+        });
+    }
+
+    page
+}

@@ -1,0 +1,591 @@
+//! End-to-end tests of the sync engine against a stand-in for the official
+//! CLI (`fake_proton_drive.py`), which keeps "Drive" in a local directory.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+
+use pds_core::cli::Cancel;
+use pds_core::config::{Config, Direction, Pair};
+use pds_core::engine::{self, RunLock, RunResult};
+use pds_core::history;
+
+struct World {
+    root: PathBuf,
+    config: Config,
+    log: Mutex<Vec<String>>,
+}
+
+impl World {
+    fn new(tag: &str) -> World {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pds-engine-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["remote/my-files", "ctl", "state", "local"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        // One shared wrapper script, written once before any test starts a
+        // process: writing an executable while another thread forks makes
+        // exec fail with "Text file busy". Each world reaches it through its
+        // own symlink, and the script finds the world from that path.
+        static WRAPPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let shared = WRAPPER.get_or_init(|| {
+            let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_proton_drive.py");
+            let path = std::env::temp_dir().join(format!("pds-engine-wrapper-{}", std::process::id()));
+            pds_core::util::write_executable(
+                &path,
+                &format!(
+                    "#!/bin/sh\nd=$(dirname \"$0\")\nFAKE_REMOTE=\"$d/remote\" FAKE_CTL=\"$d/ctl\" exec python3 -I '{}' \"$@\"\n",
+                    fake.display()
+                ),
+            )
+            .unwrap();
+            path
+        });
+        let wrapper = root.join("proton-drive");
+        std::os::unix::fs::symlink(shared, &wrapper).unwrap();
+        let config = Config {
+            cli_path: wrapper.display().to_string(),
+            pairs: vec![Pair {
+                id: "default".into(),
+                local: root.join("local").display().to_string(),
+                ..Pair::default()
+            }],
+            ..Config::default()
+        };
+        World { root, config, log: Mutex::new(Vec::new()) }
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.join("state")
+    }
+
+    fn remote(&self, rel: &str) -> PathBuf {
+        self.root.join("remote/my-files").join(rel)
+    }
+
+    fn local(&self, rel: &str) -> PathBuf {
+        self.root.join("local").join(rel)
+    }
+
+    fn put(path: PathBuf, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn read(path: PathBuf) -> String {
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    fn ctl(&self, name: &str, text: &str) {
+        fs::write(self.root.join("ctl").join(name), text).unwrap();
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.root.join("ctl/calls")).unwrap_or_default()
+    }
+
+    fn status(&self) -> String {
+        fs::read_to_string(self.state().join("status")).unwrap_or_default().trim().to_string()
+    }
+
+    fn run(&self) -> RunResult {
+        let log = |msg: &str| self.log.lock().unwrap().push(msg.to_string());
+        engine::run(&self.config, &self.state(), None, false, false, &Cancel::new(), &log)
+    }
+
+    /// Runs and returns the outcome of the only pair.
+    fn run_one(&self) -> engine::PairOutcome {
+        match self.run() {
+            RunResult::Done(mut outcomes) => {
+                assert_eq!(outcomes.len(), 1, "{:?}", self.log.lock().unwrap());
+                outcomes.remove(0)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn log_text(&self) -> String {
+        self.log.lock().unwrap().join("\n")
+    }
+
+    /// Makes the next run see files written from now on as changed, whatever
+    /// the clock's resolution.
+    fn tick() {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+#[test]
+fn first_run_downloads_everything_and_uploads_nothing() {
+    let w = World::new("first");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/deep/b.txt"), "beta");
+    World::put(w.remote("top.txt"), "top");
+    fs::create_dir_all(w.remote("EmptyRemote")).unwrap();
+
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert_eq!(outcome.downloaded, 3);
+    assert_eq!(outcome.uploaded, 0);
+    assert_eq!(World::read(w.local("Docs/deep/b.txt")), "beta");
+    assert_eq!(World::read(w.local("top.txt")), "top");
+    assert!(w.local("EmptyRemote").is_dir());
+    assert!(!w.calls().contains("upload"), "{}", w.calls());
+    assert!(w.log_text().contains("first run"));
+
+    assert_eq!(w.status(), "synced");
+    assert_eq!(World::read(w.state().join("root")).trim(), w.local("").display().to_string().trim_end_matches('/'));
+    assert!(w.state().join("last-success").exists());
+    assert!(w.state().join("synced-until").exists());
+    assert!(!w.state().join("download-in-progress").exists());
+    assert!(!w.state().join("progress.json").exists());
+    assert!(!w.state().join("staging").exists());
+
+    let entries = history::load(&w.state());
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].ok && entries[0].downloaded == 3);
+}
+
+#[test]
+fn later_runs_upload_local_changes_and_fetch_new_remote_files() {
+    let w = World::new("second");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/keep.txt"), "remote keep");
+    { let o = w.run_one(); assert!(o.ok, "{o:?}\n{}", w.log_text()); }
+    World::tick();
+
+    World::put(w.local("Docs/a.txt"), "alpha edited locally"); // changed file -> new revision
+    World::put(w.local("Docs/new.txt"), "new local");
+    World::put(w.local("Fresh/x.txt"), "x");
+    fs::create_dir_all(w.local("EmptyLocal")).unwrap();
+    World::put(w.local("Docs/draft.tmp"), "never uploaded");
+    World::put(w.local("Docs/.~lock.a.odt#"), "never uploaded");
+    std::os::unix::fs::symlink("/etc/hostname", w.local("Docs/link")).unwrap();
+    World::put(w.remote("Docs/from-remote.txt"), "new on drive");
+    // changed on Drive only: not pulled over the existing local copy
+    World::put(w.remote("Docs/keep.txt"), "remote keep v2");
+
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/a.txt")), "alpha edited locally");
+    assert_eq!(World::read(w.remote("Docs/new.txt")), "new local");
+    assert_eq!(World::read(w.remote("Fresh/x.txt")), "x");
+    assert!(w.remote("EmptyLocal").is_dir());
+    assert!(!w.remote("Docs/draft.tmp").exists());
+    assert!(!w.remote("Docs/.~lock.a.odt#").exists());
+    assert!(!w.remote("Docs/link").exists());
+    assert_eq!(World::read(w.local("Docs/from-remote.txt")), "new on drive");
+    assert_eq!(World::read(w.local("Docs/keep.txt")), "remote keep", "existing local files are never overwritten");
+    assert!(outcome.uploaded >= 3);
+    assert!(!w.state().join("staging").exists());
+
+    // the Activity page lists what was synced, newest first
+    let recent = pds_core::recent::load(&w.state());
+    let find = |rel: &str| recent.iter().find(|i| i.path == w.local(rel)).cloned();
+    let fetched = find("Docs/from-remote.txt").expect("downloaded file listed");
+    assert!(!fetched.uploaded && fetched.size == 12 && fetched.remote == "/my-files/Docs/from-remote.txt");
+    for rel in ["Docs/a.txt", "Docs/new.txt", "Fresh/x.txt"] {
+        assert!(find(rel).is_some_and(|i| i.uploaded), "{rel} in {recent:?}");
+    }
+    // keep.txt is listed from the first run, when it was downloaded
+    assert!(find("Docs/keep.txt").is_some_and(|i| !i.uploaded && i.time < fetched.time + 1));
+    for rel in ["Docs/draft.tmp", "Docs/.~lock.a.odt#", "Docs/link"] {
+        assert!(find(rel).is_none(), "{rel} must not be listed");
+    }
+
+    // nothing changed: nothing is uploaded again
+    World::tick();
+    let before = w.calls().matches("filesystem upload").count();
+    let outcome = w.run_one();
+    assert!(outcome.ok);
+    assert_eq!(outcome.uploaded, 0, "{}", w.log_text());
+    assert_eq!(w.calls().matches("filesystem upload").count(), before);
+}
+
+#[test]
+fn a_killed_download_is_verified_before_anything_is_uploaded() {
+    let w = World::new("killed");
+    World::put(w.remote("Docs/big.bin"), "0123456789");
+    World::put(w.remote("Docs/fine.txt"), "fine");
+    { let o = w.run_one(); assert!(o.ok, "{o:?}\n{}", w.log_text()); }
+    World::tick();
+
+    // a run was killed while writing big.bin: marker left, file truncated
+    World::put(w.local("Docs/big.bin"), "01234");
+    World::put(w.local("Docs/local-only.txt"), "mine");
+    fs::write(w.state().join("download-in-progress"), "").unwrap();
+
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert!(w.log_text().contains("setting aside file that differs from Drive: Docs/big.bin"), "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/big.bin")), "0123456789", "the truncated copy must not reach Drive");
+    assert_eq!(World::read(w.local("Docs/big.bin")), "0123456789", "the file is downloaded again");
+    assert_eq!(World::read(w.remote("Docs/local-only.txt")), "mine");
+    assert!(!w.state().join("download-in-progress").exists());
+
+    // the truncated copy is kept in quarantine
+    let quarantined: Vec<PathBuf> = fs::read_dir(w.state().join("quarantine"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("Docs/big.bin"))
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(World::read(quarantined[0].clone()), "01234");
+}
+
+#[test]
+fn a_failed_item_blocks_uploads_until_a_clean_download() {
+    let w = World::new("failed");
+    World::put(w.remote("Good/a.txt"), "aaaa");
+    World::put(w.remote("Bad/b.txt"), "bbbbbbbb");
+    World::put(w.local("Local/mine.txt"), "mine"); // not a first run: local has content
+    w.ctl("fail-download", "Bad\n");
+
+    let outcome = w.run_one();
+    assert!(!outcome.ok);
+    assert!(outcome.errors.iter().any(|e| e.starts_with("download Bad:")), "{:?}", outcome.errors);
+    assert_eq!(w.status(), "failed");
+    assert_eq!(World::read(w.local("Good/a.txt")), "aaaa");
+    assert!(!w.local("Bad/b.txt").exists(), "the truncated file is set aside: {}", w.log_text());
+    assert!(!w.calls().contains("filesystem upload"), "nothing is uploaded after an unclean download");
+    assert!(!w.remote("Local/mine.txt").exists());
+    assert!(!w.state().join("download-in-progress").exists(), "verified, so the marker is gone");
+    assert!(!w.state().join("last-success").exists());
+    let entries = history::load(&w.state());
+    assert!(!entries[0].ok && !entries[0].errors.is_empty());
+
+    w.ctl("fail-download", "");
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Bad/b.txt")), "bbbbbbbb");
+    assert_eq!(World::read(w.remote("Local/mine.txt")), "mine");
+    assert_eq!(w.status(), "synced");
+}
+
+#[test]
+fn an_unverifiable_failure_keeps_the_marker_for_the_next_run() {
+    let w = World::new("pending");
+    World::put(w.remote("Bad/b.txt"), "bbbbbbbb");
+    World::put(w.local("Local/mine.txt"), "mine");
+    w.ctl("fail-download", "Bad\n");
+    // the marker is written by the engine; make verification impossible by
+    // signing out right after the failed download would be awkward to time,
+    // so run once, then put the truncated file and the marker back by hand
+    assert!(!w.run_one().ok);
+    World::put(w.local("Bad/b.txt"), "bbbb");
+    let since = pds_core::util::now_secs() - 5;
+    fs::write(w.state().join("download-in-progress"), format!("[{{\"name\":\"Bad\",\"since\":{since}}}]")).unwrap();
+    // date the marker in the future, so that nothing is suspect by the
+    // "written shortly before the run was killed" rule: only the recorded item counts
+    pds_core::util::touch_at(&w.state().join("download-in-progress"), since + 10_000).unwrap();
+    w.ctl("fail-download", "");
+
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Bad/b.txt")), "bbbbbbbb");
+    assert_eq!(World::read(w.remote("Bad/b.txt")), "bbbbbbbb");
+}
+
+#[test]
+fn an_expired_session_fails_without_touching_anything() {
+    let w = World::new("auth");
+    World::put(w.local("mine.txt"), "mine");
+    w.ctl("not-logged-in", "");
+    let outcome = w.run_one();
+    assert!(!outcome.ok && outcome.auth_expired, "{outcome:?}");
+    assert_eq!(w.status(), "failed");
+    assert!(outcome.errors[0].contains("Not signed in"), "{:?}", outcome.errors);
+    assert!(!w.calls().contains("upload"));
+}
+
+#[test]
+fn excludes_and_directions() {
+    let w = World::new("excl");
+    World::put(w.remote("Docs/a.txt"), "a");
+    World::put(w.remote("Skipped/s.txt"), "s");
+    let mut w = w;
+    w.config.pairs[0].exclude = vec!["Skip*".into(), "node_modules".into()];
+    { let o = w.run_one(); assert!(o.ok, "{o:?}\n{}", w.log_text()); }
+    assert!(w.local("Docs/a.txt").exists());
+    assert!(!w.local("Skipped").exists());
+    World::tick();
+
+    World::put(w.local("Docs/node_modules/x/y.js"), "y");
+    World::put(w.local("Docs/src/main.js"), "m");
+    World::put(w.local("Skip-me.txt"), "no");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/src/main.js")), "m");
+    assert!(!w.remote("Docs/node_modules").exists());
+    assert!(!w.remote("Skip-me.txt").exists());
+    World::tick();
+
+    // download-only: local changes stay local
+    w.config.pairs[0].direction = Direction::DownloadOnly;
+    World::put(w.local("Docs/only-local.txt"), "l");
+    World::put(w.remote("Docs/only-remote.txt"), "r");
+    { let o = w.run_one(); assert!(o.ok, "{o:?}\n{}", w.log_text()); }
+    assert!(!w.remote("Docs/only-local.txt").exists());
+    assert_eq!(World::read(w.local("Docs/only-remote.txt")), "r");
+    World::tick();
+
+    // upload-only: Drive changes stay on Drive
+    w.config.pairs[0].direction = Direction::UploadOnly;
+    World::put(w.local("Docs/up.txt"), "u");
+    World::put(w.remote("Docs/down.txt"), "d");
+    let downloads = w.calls().matches("filesystem download").count();
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/up.txt")), "u");
+    assert!(!w.local("Docs/down.txt").exists());
+    assert_eq!(w.calls().matches("filesystem download").count(), downloads);
+}
+
+#[test]
+fn a_failed_upload_is_retried_next_run() {
+    let w = World::new("upfail");
+    World::put(w.remote("Docs/a.txt"), "a");
+    { let o = w.run_one(); assert!(o.ok, "{o:?}\n{}", w.log_text()); }
+    World::tick();
+    World::put(w.local("Docs/new.txt"), "n");
+    w.ctl("fail-upload", "Docs\n");
+    let outcome = w.run_one();
+    assert!(!outcome.ok);
+    assert!(outcome.errors[0].contains("upload Docs"), "{:?}", outcome.errors);
+    assert_eq!(w.status(), "failed");
+    w.ctl("fail-upload", "");
+    World::tick();
+    { let o = w.run_one(); assert!(o.ok, "{o:?}\n{}", w.log_text()); }
+    assert_eq!(World::read(w.remote("Docs/new.txt")), "n", "the stamp did not move, so the file was picked up again");
+}
+
+#[test]
+fn pause_lock_and_second_pair() {
+    let mut w = World::new("multi");
+    World::put(w.remote("Work/w.txt"), "w");
+    World::put(w.remote("Docs/a.txt"), "a");
+    fs::create_dir_all(w.root.join("work")).unwrap();
+    w.config.pairs[0].remote = "/my-files/Docs".into();
+    w.config.pairs.push(Pair {
+        id: "work".into(),
+        local: w.root.join("work").display().to_string(),
+        remote: "/my-files/Work".into(),
+        ..Pair::default()
+    });
+
+    w.config.paused = true;
+    assert!(matches!(w.run(), RunResult::Paused));
+    assert!(w.calls().is_empty());
+    w.config.paused = false;
+
+    {
+        let _held = RunLock::acquire(&w.state()).unwrap().expect("lock is free");
+        assert!(engine::is_running(&w.state()));
+        assert!(matches!(w.run(), RunResult::Busy));
+    }
+    assert!(!engine::is_running(&w.state()));
+
+    let RunResult::Done(outcomes) = w.run() else { panic!() };
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|o| o.ok), "{}", w.log_text());
+    assert_eq!(World::read(w.local("a.txt")), "a");
+    assert_eq!(World::read(w.root.join("work/w.txt")), "w");
+    assert_eq!(World::read(w.state().join("pairs/work/status")).trim(), "synced");
+    assert_eq!(w.status(), "synced");
+
+    // overlapping pairs are refused before anything runs
+    w.config.pairs[1].local = w.local("inside").display().to_string();
+    let RunResult::Done(outcomes) = w.run() else { panic!() };
+    assert!(outcomes.iter().all(|o| !o.ok));
+    assert!(outcomes[0].errors[0].contains("overlap"));
+}
+
+#[test]
+fn mark_result_only_touches_runs_left_as_syncing() {
+    let w = World::new("mark");
+    World::put(w.remote("a.txt"), "a");
+    { let o = w.run_one(); assert!(o.ok, "{o:?}\n{}", w.log_text()); }
+    engine::mark_result(&w.config, &w.state(), false, false);
+    assert_eq!(w.status(), "synced", "a finished run keeps its result");
+    fs::write(w.state().join("status"), "syncing\n").unwrap();
+    engine::mark_result(&w.config, &w.state(), false, false);
+    assert_eq!(w.status(), "failed", "a killed run is marked as failed");
+}
+
+#[test]
+fn stopping_marks_folders_paused_until_the_next_run() {
+    let mut w = World::new("stop");
+    World::put(w.remote("a.txt"), "a");
+    { let o = w.run_one(); assert!(o.ok, "{o:?}\n{}", w.log_text()); }
+    w.config.paused = true;
+    assert!(engine::stop_runs(&w.config, &w.state(), false, std::time::Duration::from_secs(1), false));
+    assert_eq!(w.status(), "paused");
+    assert!(matches!(w.run(), RunResult::Paused));
+    assert_eq!(w.status(), "paused", "the timer leaves a stopped folder stopped");
+    {
+        let _held = RunLock::acquire(&w.state()).unwrap().expect("lock is free");
+        assert!(!engine::mark_paused(&w.config, &w.state(), false), "never under a running sync");
+    }
+    w.config.paused = false;
+    let RunResult::Done(outcomes) = w.run() else { panic!() };
+    assert!(outcomes.iter().all(|o| o.ok), "{}", w.log_text());
+    assert_eq!(w.status(), "synced", "Start syncs again");
+    engine::mark_result(&w.config, &w.state(), false, false);
+    fs::write(w.state().join("status"), "paused\n").unwrap();
+    engine::mark_result(&w.config, &w.state(), false, false);
+    assert_eq!(w.status(), "paused", "a killed run's clean-up leaves a stopped folder stopped");
+}
+
+#[test]
+fn a_new_pair_creates_its_drive_folder() {
+    let mut w = World::new("mkdir");
+    World::put(w.local("notes.txt"), "n");
+    w.config.pairs[0].remote = "/my-files/New Folder".into();
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert!(w.log_text().contains("creating the Drive folder /my-files/New Folder"));
+    assert_eq!(World::read(w.remote("New Folder/notes.txt")), "n");
+
+    // the parent must exist: nothing is created recursively by guessing
+    w.config.pairs[0].remote = "/my-files/Missing/Deeper".into();
+    let outcome = w.run_one();
+    assert!(!outcome.ok);
+    assert!(!w.remote("Missing").exists());
+}
+
+#[test]
+fn a_repointed_pair_starts_fresh() {
+    let mut w = World::new("moved");
+    World::put(w.remote("A/a.txt"), "a");
+    fs::create_dir_all(w.remote("B")).unwrap();
+    w.config.pairs[0].remote = "/my-files/A".into();
+    { let o = w.run_one(); assert!(o.ok, "{o:?}\n{}", w.log_text()); }
+    World::tick();
+
+    // same local folder, other Drive folder: everything local has to go up
+    w.config.pairs[0].remote = "/my-files/B".into();
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert!(w.log_text().contains("treating it as a new one"));
+    assert_eq!(World::read(w.remote("B/a.txt")), "a");
+
+    engine::forget_pair_state(&w.state(), "default");
+    assert!(!w.state().join("status").exists() && !w.state().join("root").exists());
+    assert!(w.state().join("history.json").exists());
+}
+
+#[test]
+fn sign_in_reports_the_address_and_waits() {
+    let w = World::new("login");
+    w.ctl("not-logged-in", "");
+    let cli = pds_core::cli::Cli::find(&w.config.cli_path).unwrap();
+    assert_eq!(cli.list("/my-files"), Err(pds_core::cli::CliError::NotLoggedIn));
+
+    // cancelled while waiting for the browser
+    let cancel = Cancel::new();
+    let mut seen = Vec::new();
+    let result = cli.login(&cancel, &mut |url| {
+        seen.push(url.to_string());
+        cancel.cancel();
+    });
+    assert_eq!(result, Err(pds_core::cli::CliError::Cancelled));
+    assert_eq!(seen, ["https://account.proton.me/fake-sign-in#selector"]);
+
+    // finished in the browser
+    w.ctl("login-done", "");
+    assert_eq!(cli.login(&Cancel::new(), &mut |_| {}), Ok(true));
+    assert!(cli.list("/my-files").is_ok());
+}
+
+/// Counts the CLI calls that start with `command` and mention `item`.
+fn count_calls(w: &World, command: &str, item: &str) -> usize {
+    w.calls().lines().filter(|l| l.starts_with(command) && l.split(' ').any(|a| a.ends_with(&format!("/{item}")))).count()
+}
+
+#[test]
+fn an_unfinished_round_goes_on_where_it_stopped() {
+    // never synced, but the local folder already has files (like a folder
+    // that an older setup filled): the first round is long and may break off
+    let w = World::new("round");
+    World::put(w.remote("Good/a.txt"), "aaaa");
+    World::put(w.remote("Bad/b.txt"), "bbbbbbbb");
+    World::put(w.local("Mine/m.txt"), "mine");
+    World::put(w.local("Other/o.txt"), "other");
+    let round = || engine::Round::load(&w.state());
+
+    // 1: Bad breaks off; Good is done, nothing is uploaded
+    w.ctl("fail-download", "Bad\n");
+    assert!(!w.run_one().ok);
+    assert!(round().is_some_and(|r| r.downloaded.contains_key("Good") && !r.downloaded.contains_key("Bad")), "{:?}", round());
+    assert_eq!(w.calls().matches("filesystem upload").count(), 0);
+
+    // 2: Good is not fetched again, Bad is; Mine goes up, Other fails
+    w.ctl("fail-download", "");
+    w.ctl("fail-upload", "Other\n");
+    World::tick();
+    let outcome = w.run_one();
+    assert!(!outcome.ok);
+    assert!(w.log_text().contains("going on with this sync round: 1 of 2"), "{}", w.log_text());
+    assert_eq!(count_calls(&w, "filesystem download", "Good"), 1, "{}", w.calls());
+    assert_eq!(count_calls(&w, "filesystem download", "Bad"), 2);
+    assert_eq!(World::read(w.local("Bad/b.txt")), "bbbbbbbb");
+    assert_eq!(World::read(w.remote("Mine/m.txt")), "mine");
+    assert_eq!(count_calls(&w, "filesystem upload", "Good"), 0, "what came from Drive is not sent back: {}", w.calls());
+    assert_eq!(count_calls(&w, "filesystem upload", "Bad"), 0, "{}", w.calls());
+    assert!(round().is_some_and(|r| r.uploaded.contains_key("Mine") && !r.uploaded.contains_key("Other")));
+    assert!(!w.state().join("synced-until").exists());
+
+    // 3: only Other is left to do; the round ends and the folder is green
+    w.ctl("fail-upload", "");
+    World::tick();
+    World::put(w.local("Mine/later.txt"), "changed during the round");
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Other/o.txt")), "other");
+    assert_eq!(World::read(w.remote("Mine/later.txt")), "changed during the round");
+    assert_eq!(count_calls(&w, "filesystem download", "Good"), 1, "{}", w.calls());
+    assert_eq!(count_calls(&w, "filesystem download", "Bad"), 2, "{}", w.calls());
+    assert_eq!(count_calls(&w, "filesystem upload", "Good") + count_calls(&w, "filesystem upload", "Bad"), 0);
+    assert_eq!(w.status(), "synced");
+    assert!(w.state().join("synced-until").exists() && w.state().join("last-success").exists());
+    assert!(round().is_none(), "a finished round is forgotten");
+
+    // 4: a new round checks everything again, and nothing is sent twice
+    World::tick();
+    let uploads = w.calls().matches("filesystem upload").count();
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(count_calls(&w, "filesystem download", "Good"), 2);
+    assert_eq!(w.calls().matches("filesystem upload").count(), uploads);
+    assert!(round().is_none());
+}
+
+#[test]
+fn an_interrupted_first_run_stays_a_first_run() {
+    let w = World::new("firstround");
+    World::put(w.remote("A/a.txt"), "a");
+    World::put(w.remote("B/b.txt"), "b");
+    w.ctl("fail-download", "B\n");
+    assert!(!w.run_one().ok);
+    assert!(engine::Round::load(&w.state()).is_some_and(|r| r.first_run));
+    w.ctl("fail-download", "");
+    World::tick();
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert!(w.log_text().contains("first run"), "{}", w.log_text());
+    assert_eq!(w.calls().matches("filesystem upload").count(), 0, "{}", w.calls());
+    assert_eq!(count_calls(&w, "filesystem download", "A"), 1);
+    assert_eq!(w.status(), "synced");
+}

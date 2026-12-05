@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Proton Drive Sync
+Comment=Sync folders with Proton Drive
+Exec=proton-drive-sync-gui
+Icon=io.github.solosaftis.ProtonDriveSync
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupNotify=true

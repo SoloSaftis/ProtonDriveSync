@@ -1,0 +1,21 @@
+[package]
+name = "pds-gui"
+description = "Proton Drive Sync: desktop window and tray icon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "proton-drive-sync-gui"
+path = "src/main.rs"
+
+[dependencies]
+pds-core.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+libc.workspace = true
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+async-channel = "2"

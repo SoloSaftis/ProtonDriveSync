@@ -1,0 +1,24 @@
+//! Sync engine and helpers shared by the command line tool and the GUI.
+//!
+//! Nothing here talks to Proton directly: every Drive operation goes through
+//! Proton's official `proton-drive` command line program, which also owns the
+//! login session (kept in the system keyring).
+
+pub mod cli;
+pub mod config;
+pub mod desktop;
+pub mod engine;
+pub mod file_status;
+pub mod history;
+pub mod notify;
+pub mod paths;
+pub mod recent;
+pub mod storage;
+pub mod systemd;
+pub mod util;
+
+pub use pds_status as status;
+
+pub const APP_ID: &str = "io.github.solosaftis.ProtonDriveSync";
+pub const APP_NAME: &str = "Proton Drive Sync";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

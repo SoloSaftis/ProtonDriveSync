@@ -1,0 +1,294 @@
+<div align="center">
+
+<img src="data/icons/apps/256/io.github.solosaftis.ProtonDriveSync.png" alt="" width="96">
+
+# Proton Drive Sync
+
+**Keep folders on your Linux computer in sync with Proton Drive.**
+
+KDE Plasma · GNOME · a desktop window, a tray icon and sync emblems in your file manager · free and open source
+
+<img src="assets/screenshots/activity.png" alt="The Activity page: synced, with the files that were just uploaded and downloaded, the Pause sync button and the storage meter" width="820">
+
+</div>
+
+Proton has no Drive app for Linux, only a command-line program, the official
+[Proton Drive CLI](https://proton.me/download/drive/cli/index.html). Proton
+Drive Sync puts a window, a tray icon and automatic syncing around it, laid
+out like Proton Drive's Windows and macOS apps.
+
+> **Unofficial.** This app is not made by, endorsed by or affiliated with
+> Proton AG. Every Drive operation goes through Proton's own CLI, which also
+> keeps your login; this app never sees your password and contains none of
+> Proton's code.
+
+## What it does
+
+- **Syncs in the background.** Every hour (you choose how often), and when you
+  click **Sync now**. New files on Drive come down, new and changed files on
+  this computer go up. Pause and resume at any time; a long first sync picks
+  up where it stopped.
+- **Shows the state everywhere.** Green when synced, blue while syncing,
+  grey when paused, red when something failed: in the window, in the tray,
+  and on KDE Plasma on your files and folders in Dolphin.
+- **Activity:** the files synced most recently, with a download or upload
+  arrow, folder, size and when; click a file to open it.
+- **My files:** browse your Drive, with each item's sync state. Download,
+  upload, new folder, rename, move to trash.
+- **Photos:** your photo timeline by day and your albums, with previews.
+  Download or upload photos.
+- **Shared with me:** what others share with you; accept or decline
+  invitations.
+- **Trash:** restore or delete permanently.
+- **Several folders:** sync more than one folder, each both ways, upload only
+  or download only, with names to skip (like `node_modules` or `*.iso`).
+- **Storage meter** in the corner, and your account on the Account page.
+
+<div align="center">
+<img src="assets/screenshots/my-files.png" alt="My files: the folders on Drive, each marked Synced" width="410">
+<img src="assets/screenshots/account.png" alt="The Account page: signed in, storage used and the plan's size" width="410">
+</div>
+
+## Install
+
+You need a 64-bit Linux with **GTK 4.14** and **libadwaita 1.6** or newer:
+Arch, Manjaro, CachyOS, Fedora 41+, openSUSE Tumbleweed, Debian 13, Ubuntu
+25.04 or newer. It is installed from source, for your user only; it takes a
+few minutes.
+
+### 1. Install Proton's CLI
+
+1. Download the Linux version of the **Proton Drive CLI** from
+   [proton.me/download/drive/cli](https://proton.me/download/drive/cli/index.html).
+2. Put it where Proton Drive Sync finds it, and make it runnable (use the
+   name of the file you downloaded):
+
+   ```sh
+   mkdir -p ~/.local/bin
+   install -m 755 ~/Downloads/proton-drive ~/.local/bin/proton-drive
+   ```
+
+You don't need to sign in yet; the app does that with you.
+
+### 2. Install what the build needs
+
+Pick your Linux. The second line is for the Dolphin emblems on KDE Plasma;
+skip it on GNOME.
+
+**Arch, Manjaro, CachyOS, EndeavourOS**
+```sh
+sudo pacman -S --needed git rust base-devel pkgconf gtk4 libadwaita python
+sudo pacman -S --needed qt6-base kio
+```
+
+**Fedora**
+```sh
+sudo dnf install git cargo rust gcc pkgconf-pkg-config gtk4-devel libadwaita-devel python3
+sudo dnf install gcc-c++ qt6-qtbase-devel kf6-kio-devel
+```
+
+**openSUSE Tumbleweed**
+```sh
+sudo zypper install git cargo rust gcc pkgconf gtk4-devel libadwaita-devel python3
+sudo zypper install gcc-c++ qt6-base-devel kf6-kio-devel
+```
+
+**Debian 13, Ubuntu 25.04 or newer**
+```sh
+sudo apt install git cargo rustc gcc pkg-config libgtk-4-dev libadwaita-1-dev python3
+sudo apt install g++ qt6-base-dev qt6-base-dev-tools libkf6kio-dev
+```
+
+Rust 1.85 or newer is needed. If `cargo --version` shows an older one, get
+the current Rust from [rustup.rs](https://rustup.rs) instead.
+
+### 3. Build and install
+
+```sh
+git clone https://github.com/SoloSaftis/ProtonDriveSync.git
+cd ProtonDriveSync
+scripts/install.sh
+```
+
+The installer builds the app, installs it in `~/.local`, turns on the
+background sync and the tray icon at login, and opens the window. If it
+finds something missing it tells you what, and changes nothing.
+
+**KDE Plasma only:** the emblems in Dolphin come from a small plugin that has
+to go into a system folder. The installer ends by printing the one command
+for it, which asks for your password. Run it, then close and reopen Dolphin.
+
+To see what the installer would do without changing anything:
+`scripts/install.sh --dry-run`.
+
+## First start
+
+1. **Sign in.** The window shows **Sign in to Proton**; click it and sign in
+   on Proton's web page in your browser (the CLI only signs in that way).
+   The app goes on by itself when you are done. A link is shown too, if you
+   would rather sign in on another device.
+2. **Your folder.** By default your whole Drive (**My files**) is synced with
+   `~/ProtonDrive`. To change that, or to add folders, go to **My computer**.
+3. **The first sync** downloads everything on Drive that isn't on this
+   computer yet. With a lot of data this can take hours; you can keep
+   working, pause, or shut down, and the next sync carries on where it
+   stopped. The folder turns green when everything is in sync.
+
+## Using it
+
+| Where | What you do there |
+|---|---|
+| **Activity** | See what was synced and whether all is well. **Sync now**, **Pause sync** / **Resume sync**. |
+| **My computer** | The folders you sync: add, change (direction, names to skip), stop syncing. Recent sync runs. |
+| **My files** | Browse Drive; download, upload, new folder, rename, move to trash. |
+| **Photos** | Your photo timeline and albums; download and upload photos. |
+| **Shared with me** | Files others share with you, and invitations. |
+| **Trash** | Restore, delete permanently, empty the trash. |
+| **Settings** | How often to sync, notifications, tray icon at login, where downloads go, the CLI. |
+| **Account** | Who is signed in, storage used, your plan's size, sign out. |
+| **Help** | Proton's guides, the log folder, and diagnostic info to copy into a bug report. |
+
+**The tray icon** shows the state and has Sync now, Pause syncing and Quit.
+Closing the window keeps the app in the tray. **Quit** pauses syncing until
+you open the app again and click **Resume sync**.
+
+**The states** (in the window, the tray, and in Dolphin on KDE):
+
+| | |
+|---|---|
+| 🟢 Synced | Everything is on Drive and on this computer. |
+| 🔵 Syncing | A sync is running. |
+| ⚪ Paused | Syncing is paused. |
+| 🔴 Sync failed | The last sync had a problem; the Activity page says what. |
+
+**On KDE Plasma**, Dolphin shows the state on the synced folder, on every
+file and folder in it (with the plugin), and on its entry in **Places** if you have one.
+**On GNOME**, Files (Nautilus) has no way for other apps to add emblems, so
+the state is shown in the window and the tray. The tray icon on GNOME needs
+the
+[AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/)
+(Ubuntu and Fedora have it already or in their extension apps); without it,
+closing the window quits.
+
+**From a terminal**, `proton-drive-sync` does the same as the window:
+
+```sh
+proton-drive-sync status      # what each folder is doing
+proton-drive-sync             # sync now
+proton-drive-sync pause       # pause syncing (resume: proton-drive-sync resume)
+proton-drive-sync help        # everything else
+```
+
+## How syncing works
+
+Each sync, for each synced folder:
+
+1. **Download** what is on Drive but not on this computer. A file that is on
+   both is never overwritten by the one on Drive.
+2. **Upload** what was created or changed on this computer since the last
+   sync. A changed file becomes a new version on Drive; older versions stay
+   in Drive's version history.
+
+What Proton's CLI cannot do yet, so this app can't either:
+
+- **Deleting or renaming** a file on one side is not repeated on the other
+  side. Delete or rename it in both places (on Drive, in **My files** or on
+  drive.proton.me).
+- A file changed **only on Drive** (for example on your phone) is not
+  downloaded again over the copy on this computer. Download it from **My
+  files** to replace it.
+
+If a sync stops in the middle of a download (a crash, a power cut), files
+that may be incomplete are compared with Drive before anything is uploaded;
+any that differ are set aside in `~/.local/state/proton-drive-sync/quarantine`
+for 14 days and downloaded again, so a broken file never replaces the good
+one on Drive.
+
+## Update
+
+```sh
+cd ProtonDriveSync
+git pull
+scripts/install.sh
+```
+
+Your folders, settings and login are kept. If a sync is running, the
+installer asks you to pause it first.
+
+## Uninstall
+
+```sh
+scripts/install.sh --uninstall
+```
+
+This removes the app, the background sync and the tray icon. Your files, your
+settings (`~/.config/proton-drive-sync`) and your Proton login are left as
+they are; it prints the command to remove the Dolphin plugin too. To sign out
+of Proton first, use **Account → Sign out**.
+
+## Questions and problems
+
+**The folder stays blue (syncing) for a long time.** The first sync of a big
+Drive takes hours. The Activity page shows what is being downloaded or
+uploaded right now. Pausing or restarting doesn't lose progress.
+
+**It says "Not signed in".** Proton's sessions expire now and then. Open the
+window and sign in again; nothing is lost.
+
+**The tray icon doesn't show on GNOME.** Install the AppIndicator extension
+(see above).
+
+**There are no emblems in Dolphin.** Run the `sudo install …` line the
+installer printed, then close and reopen Dolphin (`kquitapp6 dolphin`).
+
+**Something failed.** The Activity page lists the errors. **Help → Copy
+diagnostic info** copies the versions and the last runs (no account details)
+for a [bug report](https://github.com/SoloSaftis/ProtonDriveSync/issues). The
+log is in `~/.local/state/proton-drive-sync`.
+
+**Can I sync a folder other than My files?** Yes: in **My computer**, add a
+folder and choose a Drive folder inside My files for it.
+
+**Is my data safe?** Your files go only between this computer and Proton,
+through Proton's own CLI, encrypted the way Proton encrypts them. This app
+collects nothing and sends nothing anywhere else.
+
+## Privacy
+
+No account, no tracking, no analytics. The app talks to nothing but Proton's
+CLI on your computer. It keeps its settings in `~/.config/proton-drive-sync`
+and its state (the sync log, recent files, storage measurement) in
+`~/.local/state/proton-drive-sync`. Your Proton login is kept by Proton's CLI,
+not by this app.
+
+## For developers
+
+```sh
+cargo test                       # unit tests and end-to-end engine tests (need python3)
+cargo build --release            # target/release/proton-drive-sync and proton-drive-sync-gui
+plugin/dolphin/build.sh          # target/plugin/protondrivesync.so (KDE only)
+scripts/stability.sh 10          # 10 full sync rounds with interruptions, against a pretend Drive
+scripts/screenshots.sh           # the pictures in assets/screenshots, from made-up demo data
+```
+
+```
+crates/pds-status    status rules shared by the engine, the window and the plugin
+crates/pds-overlay   C interface to pds-status, for the Dolphin plugin
+crates/pds-core      the sync engine, the CLI wrapper, settings, history, desktop integration
+crates/pds-cli       the proton-drive-sync command
+crates/pds-gui       the window and the tray icon (GTK 4, libadwaita)
+plugin/dolphin       the Dolphin emblem plugin (a thin C++ shell, as KDE requires)
+data/                icons, the desktop entry and the style sheet
+scripts/             install, stability check, screenshots
+```
+
+Settings can be pointed elsewhere for testing with `PROTON_SYNC_CONFIG`,
+`PROTON_SYNC_STATE` and `PROTON_DRIVE_CLI`.
+
+## Credits and license
+
+MIT License, see [LICENSE](LICENSE). Parts are ported from or modelled on
+VoxHash's [proton-drive-desktop](https://github.com/VoxHash/proton-drive-desktop)
+(MIT); see [THIRD-PARTY.md](THIRD-PARTY.md). Proton and Proton Drive are
+trademarks of Proton AG. How this project is made with an AI assistant:
+[AI-DISCLOSURE.md](AI-DISCLOSURE.md).

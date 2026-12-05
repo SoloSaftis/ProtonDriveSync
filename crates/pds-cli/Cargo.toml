@@ -1,0 +1,17 @@
+[package]
+name = "pds-cli"
+description = "proton-drive-sync: the background sync command"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "proton-drive-sync"
+path = "src/main.rs"
+
+[dependencies]
+pds-core.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+libc.workspace = true

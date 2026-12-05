@@ -1,0 +1,218 @@
+//! Shows the sync state on the desktop: the state files read by the GUI and
+//! the Dolphin plugin, the icon of the folder's entry in Dolphin's sidebar,
+//! and, when the plugin is not installed, badge icons on the folders.
+
+use std::fs::{self, File, FileTimes};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::paths;
+use crate::status::State;
+use crate::util::write_atomic;
+
+/// First line of the `.directory` files this program writes, so it never
+/// touches one the user made.
+const ICON_TAG: &str = "# managed by proton-drive-sync";
+
+static ICON_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<bookmark:icon name="[^"]*"/>"#).unwrap());
+
+/// The Dolphin overlay plugin draws emblems on every file and folder; when it
+/// is installed the `.directory` folder icons are not needed and get removed.
+pub fn plugin_installed() -> bool {
+    Path::new("/usr/lib/qt6/plugins/kf6/overlayicon/protondrivesync.so").exists()
+        || paths::home().join(".local/lib/qt6/plugins/kf6/overlayicon/protondrivesync.so").exists()
+}
+
+pub fn status_icon(state: State) -> PathBuf {
+    paths::data_dir().join("icons").join(format!("{}.png", state.as_str()))
+}
+
+/// `file://` URI of an absolute path, percent-encoded like Python's `Path.as_uri`.
+pub fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/_.-~".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+/// Writes the state files of one synced folder.
+pub fn write_state(state_dir: &Path, local: &Path, state: State) {
+    let _ = fs::create_dir_all(state_dir);
+    let _ = write_atomic(&state_dir.join("root"), format!("{}\n", local.display()).as_bytes());
+    let _ = write_atomic(&state_dir.join("status"), format!("{}\n", state.as_str()).as_bytes());
+}
+
+/// Returns `xml` with the icon of the sidebar entry for `local` replaced, or
+/// `None` if there is no such entry or nothing to change.
+fn with_sidebar_icon(xml: &str, local: &Path, icon: &Path) -> Option<String> {
+    let start = xml.find(&format!("<bookmark href=\"{}\">", file_uri(local)))?;
+    let end = start + xml[start..].find("</bookmark>")?;
+    let block = &xml[start..end];
+    let replacement = format!("<bookmark:icon name=\"{}\"/>", icon.display());
+    if !ICON_RE.is_match(block) {
+        return None;
+    }
+    let new_block = ICON_RE.replace(block, regex::NoExpand(&replacement));
+    (new_block != block).then(|| format!("{}{}{}", &xml[..start], new_block, &xml[end..]))
+}
+
+/// Points the Places (sidebar) entry for `local` at the icon for the state.
+fn set_sidebar_icon(local: &Path, icon: &Path) {
+    let places = paths::home().join(".local/share/user-places.xbel");
+    let Ok(xml) = fs::read_to_string(&places) else { return };
+    if let Some(updated) = with_sidebar_icon(&xml, local, icon) {
+        let _ = write_atomic(&places, updated.as_bytes());
+    }
+}
+
+/// Badge icons on `local` and its top-level folders through `.directory`
+/// files. When the plugin is installed it draws the badges itself: the
+/// top-level folders' files are removed again, and the synced folder keeps
+/// the app icon (`.directory` is never uploaded).
+fn sync_directory_icons(local: &Path, icon: &Path, plugin: bool) -> Vec<PathBuf> {
+    let content = format!("{ICON_TAG}\n[Desktop Entry]\nIcon={}\n", icon.display());
+    let root_content = if plugin { format!("{ICON_TAG}\n[Desktop Entry]\nIcon={}\n", crate::APP_ID) } else { content.clone() };
+    let Ok(entries) = fs::read_dir(local) else { return Vec::new() };
+    let mut targets: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    targets.sort();
+    targets.insert(0, local.to_path_buf());
+
+    let mut changed = Vec::new();
+    for dir in targets {
+        let file = dir.join(".directory");
+        let current = fs::read(&file).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        if current.as_ref().is_some_and(|c| !c.starts_with(ICON_TAG)) {
+            continue; // the user's own .directory
+        }
+        let want = if dir == local { Some(root_content.as_str()) } else { (!plugin).then_some(content.as_str()) };
+        if current.as_deref() == want {
+            continue; // nothing to do
+        }
+        let Ok(md) = fs::metadata(&dir) else { continue };
+        let done = match want {
+            Some(text) => fs::write(&file, text),
+            None => fs::remove_file(&file),
+        };
+        if done.is_err() {
+            continue;
+        }
+        // keep the folder's own date
+        if let (Ok(accessed), Ok(modified), Ok(handle)) = (md.accessed(), md.modified(), File::open(&dir)) {
+            let _ = handle.set_times(FileTimes::new().set_accessed(accessed).set_modified(modified));
+        }
+        changed.push(dir);
+    }
+    changed
+}
+
+/// Asks Dolphin and other KDE apps to redraw these folders.
+fn notify_changed(changed: &[PathBuf]) {
+    if changed.is_empty() {
+        return;
+    }
+    let urls: Vec<String> = changed.iter().map(|d| format!("'{}'", file_uri(d).replace('\'', "%27"))).collect();
+    let _ = Command::new("gdbus")
+        .args(["emit", "--session", "--object-path", "/KDirNotify", "--signal", "org.kde.KDirNotify.FilesChanged"])
+        .arg(format!("[{}]", urls.join(", ")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Records the state of one synced folder and, with `integrate`, shows it in
+/// the file manager.
+pub fn set_status(state_dir: &Path, local: &Path, state: State, integrate: bool) {
+    write_state(state_dir, local, state);
+    if integrate {
+        show_status(local, state);
+    }
+}
+
+/// Shows `state` in the file manager (the Places entry, the synced folder's
+/// icon) without recording it; the window does this when it starts, in case
+/// an older version left the folder without its icon.
+pub fn show_status(local: &Path, state: State) {
+    let icon = status_icon(state);
+    if !icon.exists() || !local.is_dir() {
+        return;
+    }
+    set_sidebar_icon(local, &icon);
+    notify_changed(&sync_directory_icons(local, &icon, plugin_installed()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uris() {
+        assert_eq!(file_uri(Path::new("/home/me/ProtonDrive")), "file:///home/me/ProtonDrive");
+        assert_eq!(file_uri(Path::new("/a b/ø'x")), "file:///a%20b/%C3%B8%27x");
+    }
+
+    #[test]
+    fn sidebar_icon_is_replaced_only_in_the_right_entry() {
+        let xml = concat!(
+            "<bookmark href=\"file:///home/me/Other\">\n <bookmark:icon name=\"folder\"/>\n</bookmark>\n",
+            "<bookmark href=\"file:///home/me/ProtonDrive\">\n <title>Proton Drive</title>\n",
+            " <bookmark:icon name=\"/old/syncing.png\"/>\n</bookmark>\n",
+            "<bookmark href=\"file:///home/me/Later\">\n <bookmark:icon name=\"folder\"/>\n</bookmark>\n"
+        );
+        let local = Path::new("/home/me/ProtonDrive");
+        let updated = with_sidebar_icon(xml, local, Path::new("/new/$1synced.png")).unwrap();
+        assert_eq!(updated, xml.replace("/old/syncing.png", "/new/$1synced.png"));
+        assert_eq!(with_sidebar_icon(&updated, local, Path::new("/new/$1synced.png")), None, "already set");
+        assert_eq!(with_sidebar_icon(xml, Path::new("/home/me/Missing"), Path::new("/x.png")), None);
+    }
+
+    #[test]
+    fn directory_icons_are_written_and_removed_but_user_files_are_kept() {
+        let root = crate::util::test_dir("desktop");
+        fs::create_dir_all(root.join("A")).unwrap();
+        fs::create_dir_all(root.join("B")).unwrap();
+        fs::write(root.join("B/.directory"), "[Desktop Entry]\nIcon=mine\n").unwrap();
+        fs::write(root.join("file.txt"), "x").unwrap();
+        let before = fs::metadata(root.join("A")).unwrap().modified().unwrap();
+
+        sync_directory_icons(&root, Path::new("/icons/synced.png"), false);
+        let written = fs::read_to_string(root.join("A/.directory")).unwrap();
+        assert_eq!(written, "# managed by proton-drive-sync\n[Desktop Entry]\nIcon=/icons/synced.png\n");
+        assert!(root.join(".directory").exists());
+        assert_eq!(fs::read_to_string(root.join("B/.directory")).unwrap(), "[Desktop Entry]\nIcon=mine\n");
+        assert_eq!(fs::metadata(root.join("A")).unwrap().modified().unwrap(), before, "folder date is kept");
+
+        sync_directory_icons(&root, Path::new("/icons/synced.png"), true);
+        assert!(!root.join("A/.directory").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".directory")).unwrap(),
+            format!("# managed by proton-drive-sync\n[Desktop Entry]\nIcon={}\n", crate::APP_ID),
+            "the synced folder shows the app icon"
+        );
+        assert!(root.join("B/.directory").exists());
+        assert!(sync_directory_icons(&root, Path::new("/icons/synced.png"), true).is_empty(), "nothing to change twice");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn state_files() {
+        let dir = crate::util::test_dir("desktop-state");
+        set_status(&dir.join("s"), Path::new("/data/x"), State::Failed, false);
+        assert_eq!(fs::read_to_string(dir.join("s/root")).unwrap(), "/data/x\n");
+        assert_eq!(fs::read_to_string(dir.join("s/status")).unwrap(), "failed\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

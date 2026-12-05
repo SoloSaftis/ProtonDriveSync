@@ -1,0 +1,173 @@
+#!/bin/sh
+# Builds and installs Proton Drive Sync for the current user (in ~/.local),
+# turns on the background sync and the tray icon at login.
+#
+#   scripts/install.sh              build and install (or update)
+#   scripts/install.sh --dry-run    only show what would be done
+#   scripts/install.sh --uninstall  remove the program; your files, settings
+#                                   and Proton login are kept
+#   scripts/install.sh --restore    put back an older Python setup that this
+#                                   script replaced (only if it kept a backup)
+#
+# The Dolphin emblem plugin (KDE only) goes into a system folder; the one
+# command that needs your password is printed at the end.
+set -eu
+
+top="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$HOME/.local/bin"
+share="${XDG_DATA_HOME:-$HOME/.local/share}"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+state="${PROTON_SYNC_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/proton-drive-sync}"
+backup="$share/proton-drive-sync/legacy-backup"
+units="$config/systemd/user"
+app_id=io.github.solosaftis.ProtonDriveSync
+. "$top/plugin/dolphin/qt-paths.sh"
+plugin_dir="${QT6_PLUGINS:-/usr/lib/qt6/plugins}/kf6/overlayicon"
+
+mode=install
+case "${1:-}" in
+    "") ;;
+    --dry-run) mode=dry ;;
+    --uninstall) mode=uninstall ;;
+    --restore) mode=restore ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "usage: $0 [--dry-run | --uninstall | --restore]" >&2; exit 2 ;;
+esac
+
+run() {
+    if [ "$mode" = dry ]; then echo "  would run: $*"; else "$@"; fi
+}
+
+# A run in progress holds a lock on $state/lock; replacing the program under
+# it would leave a half-finished download unverified.
+if [ -e "$state/lock" ] && ! flock -n "$state/lock" true; then
+    echo "A sync is running right now. Pause it (Pause sync in the window, or" >&2
+    echo "  proton-drive-sync pause" >&2
+    echo "in a terminal) or wait until it is done, then run this again. Nothing was changed." >&2
+    [ "$mode" = dry ] || exit 1
+fi
+
+remove_program() {
+    systemctl --user disable --now proton-drive-sync.timer 2>/dev/null || true
+    pkill -x proton-drive-sync-gui 2>/dev/null || true
+    rm -f "$config/autostart/$app_id.desktop" "$bin/proton-drive-sync-gui" \
+        "$share/applications/$app_id.desktop" \
+        "$share/icons/hicolor/scalable/apps/$app_id.svg" \
+        "$share"/icons/hicolor/*/apps/$app_id.png
+}
+
+if [ "$mode" = uninstall ]; then
+    echo "Removing Proton Drive Sync"
+    remove_program
+    rm -f "$units/proton-drive-sync.service" "$units/proton-drive-sync.timer" "$bin/proton-drive-sync" \
+        "$share"/icons/hicolor/scalable/emblems/emblem-protonsync-*.svg
+    rm -rf "$share/proton-drive-sync/icons"
+    systemctl --user daemon-reload 2>/dev/null || true
+    echo "Done. Your synced folders, your settings ($config/proton-drive-sync)"
+    echo "and your Proton login were left as they are."
+    if [ -f "$plugin_dir/protondrivesync.so" ]; then
+        echo
+        echo "To remove the Dolphin plugin too (needs your password):"
+        echo "  sudo rm $plugin_dir/protondrivesync.so"
+    fi
+    exit 0
+fi
+
+if [ "$mode" = restore ]; then
+    [ -f "$backup/proton-drive-sync" ] || { echo "No backup in $backup; nothing to restore." >&2; exit 1; }
+    remove_program
+    install -m 755 "$backup/proton-drive-sync" "$bin/proton-drive-sync"
+    for unit in proton-drive-sync.service proton-drive-sync.timer proton-drive-tray.service; do
+        [ -f "$backup/$unit" ] && install -m 644 "$backup/$unit" "$units/$unit"
+    done
+    systemctl --user daemon-reload
+    systemctl --user enable --now proton-drive-sync.timer
+    [ -f "$backup/proton-drive-tray.service" ] && systemctl --user enable --now proton-drive-tray.service
+    echo "The original Python setup is back."
+    exit 0
+fi
+
+# --- what the build needs
+missing=""
+command -v cargo >/dev/null 2>&1 || missing="$missing Rust(cargo)"
+command -v cc >/dev/null 2>&1 || missing="$missing C-compiler"
+if command -v pkg-config >/dev/null 2>&1; then
+    pkg-config --atleast-version=4.14 gtk4 2>/dev/null || missing="$missing GTK-4.14-dev"
+    pkg-config --atleast-version=1.6 libadwaita-1 2>/dev/null || missing="$missing libadwaita-1.6-dev"
+else
+    missing="$missing pkg-config"
+fi
+if [ -n "$missing" ]; then
+    echo "Missing to build:$missing" >&2
+    echo "See \"Install\" in README.md for the command for your Linux." >&2
+    exit 1
+fi
+with_plugin=no
+if [ -n "$QT6_MOC" ] && [ -d /usr/include/KF6/KIOCore ] && command -v g++ >/dev/null 2>&1; then
+    with_plugin=yes
+fi
+
+echo "Building…"
+(cd /tmp && run cargo build --release --manifest-path "$top/Cargo.toml")
+if [ "$with_plugin" = yes ]; then
+    run "$top/plugin/dolphin/build.sh"
+else
+    echo "Skipping the Dolphin emblem plugin (needs Qt 6 and KDE Frameworks 6 development files; KDE only)."
+fi
+
+# an older Python setup of this project, if there is one, is kept for --restore
+if [ ! -f "$backup/proton-drive-sync" ] && [ -f "$bin/proton-drive-sync" ] && head -c 2 "$bin/proton-drive-sync" | grep -q '#!'; then
+    echo "Keeping a copy of the older Python setup in $backup"
+    run mkdir -p "$backup"
+    run cp -p "$bin/proton-drive-sync" "$backup/proton-drive-sync"
+    for unit in proton-drive-sync.service proton-drive-sync.timer proton-drive-tray.service; do
+        [ -f "$units/$unit" ] && run cp -p "$units/$unit" "$backup/$unit"
+    done
+    run systemctl --user disable --now proton-drive-tray.service 2>/dev/null || true
+    run rm -f "$units/proton-drive-tray.service"
+fi
+run systemctl --user stop proton-drive-sync.timer 2>/dev/null || true
+
+echo "Installing to $bin"
+run mkdir -p "$bin" "$share/applications" "$share/icons/hicolor/scalable/emblems" "$share/icons/hicolor/scalable/apps" "$share/proton-drive-sync/icons"
+# install(1) writes a new file, so a program that is running is not disturbed
+run install -m 755 "$top/target/release/proton-drive-sync" "$bin/proton-drive-sync"
+run install -m 755 "$top/target/release/proton-drive-sync-gui" "$bin/proton-drive-sync-gui"
+run install -m 644 "$top/data/applications/$app_id.desktop" "$share/applications/"
+for icon in "$top"/data/icons/*.svg; do run install -m 644 "$icon" "$share/icons/hicolor/scalable/emblems/"; done
+run install -m 644 "$top/data/icons/apps/$app_id.svg" "$share/icons/hicolor/scalable/apps/"
+for size in 16 22 24 32 48 64 128 256; do
+    run install -D -m 644 "$top/data/icons/apps/$size/$app_id.png" "$share/icons/hicolor/${size}x$size/apps/$app_id.png"
+done
+for icon in "$top"/data/icons/*.png; do run install -m 644 "$icon" "$share/proton-drive-sync/icons/"; done
+run gtk4-update-icon-cache -q -t -f "$share/icons/hicolor" 2>/dev/null || true
+# a running Plasma panel and menu only see icons in folders that existed when they started
+run gdbus emit --session --object-path /KIconLoader --signal org.kde.KIconLoader.iconChanged 0 >/dev/null 2>&1 || true
+
+echo "Turning on the background sync and the tray icon at login"
+run "$bin/proton-drive-sync" timer on
+run "$bin/proton-drive-sync" autostart on
+if [ "$mode" != dry ]; then
+    pkill -x proton-drive-sync-gui 2>/dev/null || true
+    (setsid "$bin/proton-drive-sync-gui" >/dev/null 2>&1 &)
+fi
+
+echo
+if [ "$mode" = dry ]; then
+    echo "Dry run: nothing was changed."
+else
+    echo "Done. Proton Drive Sync is open; later, start it from the application menu or the tray icon."
+fi
+case ":$PATH:" in
+    *":$bin:"*) ;;
+    *) echo "Note: $bin is not in your PATH, so type $bin/proton-drive-sync to use the command." ;;
+esac
+command -v proton-drive >/dev/null 2>&1 || [ -x "$bin/proton-drive" ] ||
+    echo "Note: Proton's proton-drive CLI was not found. Install it first (see README.md); the app asks for it too."
+[ -f "$backup/proton-drive-sync" ] && echo "To go back to the older Python setup: $0 --restore"
+if [ "$with_plugin" = yes ] && ! cmp -s "$top/target/plugin/protondrivesync.so" "$plugin_dir/protondrivesync.so" 2>/dev/null; then
+    echo
+    echo "One step needs your password: the Dolphin plugin that draws the sync emblems."
+    echo "  sudo install -D -m 755 $top/target/plugin/protondrivesync.so $plugin_dir/protondrivesync.so"
+    echo "  kquitapp6 dolphin    # then open Dolphin again"
+fi

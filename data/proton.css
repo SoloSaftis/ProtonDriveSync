@@ -1,0 +1,122 @@
+/* Look modelled on Proton Drive's desktop apps (dark theme): near-black
+   violet surfaces, a full-height navigation sidebar and Proton's purple as
+   the accent. Colours are from Proton's public design tokens. */
+:root {
+  --accent-bg-color: #6d4aff;
+  --accent-fg-color: #ffffff;
+  --accent-color: #9a84ff;
+  --destructive-bg-color: #dc3251;
+  --destructive-color: #f5718a;
+  --success-color: #1ea885;
+  --window-bg-color: #1c1b24;
+  --window-fg-color: #ffffff;
+  --view-bg-color: #1c1b24;
+  --view-fg-color: #ffffff;
+  --headerbar-bg-color: #1c1b24;
+  --headerbar-fg-color: #ffffff;
+  --headerbar-backdrop-color: #1c1b24;
+  --headerbar-shade-color: transparent;
+  --card-bg-color: #292733;
+  --card-fg-color: #ffffff;
+  --dialog-bg-color: #292733;
+  --dialog-fg-color: #ffffff;
+  --popover-bg-color: #292733;
+  --popover-fg-color: #ffffff;
+  --sidebar-bg-color: #16141c;
+  --sidebar-fg-color: #ffffff;
+  --window-radius: 12px;
+}
+
+window, dialog { font-family: "Inter", "Segoe UI", "Noto Sans", sans-serif; }
+
+/* --- sidebar --- */
+.pd-sidebar {
+  background-color: #16141c;
+  border-right: 1px solid #2d2a3a;
+  min-width: 232px;
+}
+.pd-brand { padding: 16px 18px 12px 18px; }
+.pd-brand-name { font-size: 15pt; font-weight: 700; letter-spacing: -0.2px; }
+.pd-brand-name-accent { color: #9a84ff; }
+.pd-nav { background: transparent; padding: 0 8px; }
+.pd-nav row {
+  border-radius: 8px;
+  padding: 7px 12px;
+  margin: 1px 0;
+  color: #bfbcd0;
+  font-weight: 500;
+}
+.pd-nav row:hover { background-color: rgba(255, 255, 255, 0.05); color: #ffffff; }
+.pd-nav row:selected { background-color: #292733; color: #ffffff; font-weight: 700; }
+.pd-nav row:selected image { color: #9a84ff; }
+.pd-side-status { margin: 4px 8px; padding: 6px 12px; color: #d8d5e6; font-weight: 500; border-radius: 8px; }
+
+/* storage meter at the bottom of the sidebar */
+.pd-storage { margin: 4px 8px 6px 8px; padding: 8px 12px; border-radius: 8px; color: #d8d5e6; font-weight: 500; }
+.pd-storage-title { font-weight: 500; }
+.pd-storage-text { color: #a7a4b5; font-size: 9.5pt; font-weight: 400; }
+.pd-storage-left { color: #a7a4b5; font-size: 9.5pt; font-weight: 400; }
+.pd-storage-over { color: #f5718a; }
+levelbar.pd-storage-bar trough { min-height: 6px; border-radius: 4px; background-color: #343140; padding: 0; }
+levelbar.pd-storage-bar block { min-height: 6px; border-radius: 4px; }
+levelbar.pd-storage-bar block.filled, levelbar.pd-storage-bar block.low { background-color: #9a84ff; }
+levelbar.pd-storage-bar block.high { background-color: #f0a03c; }
+levelbar.pd-storage-bar block.full { background-color: #dc3251; }
+levelbar.pd-storage-bar block.empty { background-color: transparent; }
+.pd-account { margin: 8px; padding: 6px 8px; border-radius: 8px; }
+.pd-account-mail { font-size: 9.5pt; color: #d8d5e6; }
+.pd-sidebar-sep { background-color: #2d2a3a; min-height: 1px; margin: 0 12px; }
+
+/* --- content --- */
+.pd-page-title { font-size: 14pt; font-weight: 700; }
+headerbar { box-shadow: none; border-bottom: 1px solid #2d2a3a; min-height: 52px; }
+button { border-radius: 8px; font-weight: 600; }
+button.pill { border-radius: 8px; padding: 10px 28px; }
+button.suggested-action { background-color: #6d4aff; color: #ffffff; }
+button.suggested-action:hover { background-color: #7c5cff; }
+button.suggested-action:active { background-color: #5b3de0; }
+list.boxed-list, .card { border-radius: 12px; box-shadow: none; border: 1px solid #343140; }
+list.boxed-list > row { border-color: #343140; }
+preferencesgroup > box > box > label.title, preferencesgroup .heading { font-weight: 700; }
+switch:checked { background-color: #6d4aff; }
+.pd-footer { color: #a7a4b5; font-size: 9.5pt; border-top: 1px solid #2d2a3a; padding: 6px 16px; }
+/* --- activity --- */
+.pd-activity-title { font-size: 22pt; font-weight: 700; }
+.pd-activity-state { font-size: 11pt; font-weight: 500; }
+.pd-state-synced { color: #1ea885; }
+.pd-state-syncing { color: #9a84ff; }
+.pd-state-failed { color: #f5718a; }
+.pd-state-paused { color: #f0a03c; }
+.pd-activity-detail { color: #a7a4b5; font-size: 9.5pt; }
+button.pd-pause { background-color: #3b3848; color: #ffffff; padding: 8px 20px; }
+button.pd-pause:hover { background-color: #474456; }
+.pd-problems { background-color: rgba(220, 50, 81, 0.12); border: 1px solid rgba(220, 50, 81, 0.45); border-radius: 10px; padding: 10px 14px; }
+.pd-table-head { color: #d8d5e6; font-weight: 500; padding: 6px 0; }
+.pd-activity-list { background: transparent; }
+.pd-activity-list > row { border-bottom: 1px solid #2a2834; }
+.pd-activity-list > row:hover { background-color: rgba(255, 255, 255, 0.04); }
+.pd-ok { color: #1ea885; }
+button.pd-folder-button { padding: 0 4px; min-height: 0; font-weight: 400; }
+.pd-folder-link { text-decoration: underline; color: #d8d5e6; }
+button.pd-folder-button:hover .pd-folder-link { color: #9a84ff; }
+
+/* --- photos --- */
+.pd-photo-frame { border-radius: 10px; background-color: #23202d; }
+.pd-photo-name { font-size: 9.5pt; }
+.pd-day-thumb { border-radius: 6px; }
+flowboxchild { padding: 2px; border-radius: 12px; }
+flowboxchild:hover .pd-photo-frame { box-shadow: 0 0 0 2px #6d4aff; }
+.context-action { padding: 6px 10px; font-weight: 500; }
+
+/* --- sign-in --- */
+.pd-signin { background-color: #16141c; }
+.pd-signin-card {
+  background-color: #1c1b24;
+  border: 1px solid #343140;
+  border-radius: 12px;
+  padding: 36px 40px;
+}
+.pd-signin-title { font-size: 20pt; font-weight: 700; }
+.pd-signin-sub { color: #a7a4b5; }
+.pd-signin-note { color: #8f8ca0; font-size: 9pt; }
+.pd-signin-link { font-size: 9pt; color: #9a84ff; }

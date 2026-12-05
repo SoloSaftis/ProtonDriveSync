@@ -1,0 +1,140 @@
+//! Desktop notifications for failed runs, through `notify-send`.
+//!
+//! Ported from `proton_drive_desktop/notify.py` of VoxHash's
+//! proton-drive-desktop (MIT): the same failure is announced at most once
+//! every 15 minutes, and a successful run resets that.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+use crate::util;
+
+pub const DEBOUNCE_SECONDS: i64 = 900;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct NotifyState {
+    key: String,
+    at: i64,
+}
+
+/// What to tell the user about a failed run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub summary: String,
+    pub body: String,
+    pub urgency: &'static str,
+    key: String,
+}
+
+pub fn failure_notice(detail: &str, auth_expired: bool) -> Notice {
+    if auth_expired {
+        let body = "Sign in again so your folders can sync.".to_string();
+        return Notice {
+            summary: "Proton Drive session expired".to_string(),
+            key: format!("auth:{body}"),
+            body,
+            urgency: "critical",
+        };
+    }
+    let first = detail.lines().next().unwrap_or("").trim();
+    let body = if first.is_empty() {
+        "Open Proton Drive Sync to see the details.".to_string()
+    } else if first.chars().count() > 160 {
+        format!("{}...", util::truncate(first, 157))
+    } else {
+        first.to_string()
+    };
+    Notice {
+        summary: "Proton Drive sync failed".to_string(),
+        key: format!("worker:{}", util::truncate(first, 200)),
+        body,
+        urgency: "normal",
+    }
+}
+
+fn state_file(state_dir: &Path) -> std::path::PathBuf {
+    state_dir.join("notify-state.json")
+}
+
+/// True unless this same notice was already shown within the debounce time.
+/// Records the notice as shown when it returns true.
+pub fn should_notify(state_dir: &Path, notice: &Notice, now: i64) -> bool {
+    let last: NotifyState = fs::read_to_string(state_file(state_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    if last.key == notice.key && now - last.at < DEBOUNCE_SECONDS {
+        return false;
+    }
+    let state = NotifyState { key: notice.key.clone(), at: now };
+    if let Ok(text) = serde_json::to_string(&state) {
+        let _ = util::write_atomic(&state_file(state_dir), text.as_bytes());
+    }
+    true
+}
+
+/// Forget the last notice (after a successful run).
+pub fn clear(state_dir: &Path) {
+    let _ = fs::remove_file(state_file(state_dir));
+}
+
+pub fn send(notice: &Notice) -> bool {
+    Command::new("notify-send")
+        .arg(format!("--app-name={}", crate::APP_NAME))
+        .arg(format!("--urgency={}", notice.urgency))
+        .arg("--icon=emblem-protonsync-failed")
+        .arg("--category=transfer.error")
+        .arg(&notice.summary)
+        .arg(&notice.body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Shows a notification for a failed run unless the same one was shown recently.
+pub fn notify_failure(state_dir: &Path, detail: &str, auth_expired: bool) {
+    let notice = failure_notice(detail, auth_expired);
+    if should_notify(state_dir, &notice, util::now_secs()) {
+        send(&notice);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notices() {
+        let n = failure_notice("whatever", true);
+        assert_eq!(n.summary, "Proton Drive session expired");
+        assert_eq!(n.urgency, "critical");
+        let n = failure_notice("download Work: timeout\nsecond line", false);
+        assert_eq!(n.body, "download Work: timeout");
+        assert_eq!(n.urgency, "normal");
+        let long = "x".repeat(300);
+        let n = failure_notice(&long, false);
+        assert_eq!(n.body.chars().count(), 160);
+        assert!(n.body.ends_with("..."));
+        assert_eq!(failure_notice("", false).body, "Open Proton Drive Sync to see the details.");
+    }
+
+    #[test]
+    fn debounce() {
+        let dir = util::test_dir("notify");
+        let a = failure_notice("boom", false);
+        let b = failure_notice("other", false);
+        assert!(should_notify(&dir, &a, 1000));
+        assert!(!should_notify(&dir, &a, 1000 + DEBOUNCE_SECONDS - 1));
+        assert!(should_notify(&dir, &a, 1000 + DEBOUNCE_SECONDS));
+        assert!(should_notify(&dir, &b, 2000), "a different failure is shown at once");
+        clear(&dir);
+        assert!(should_notify(&dir, &b, 2001), "a success in between resets the debounce");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

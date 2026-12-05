@@ -1,0 +1,10 @@
+[package]
+name = "pds-status"
+description = "Sync-status rules shared by the sync engine, the GUI and the file-manager overlay plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies on purpose: this crate is linked into the Dolphin plugin.
+[dependencies]

@@ -1,0 +1,6 @@
+{
+    "KPlugin": {
+        "Name": "Proton Drive sync status",
+        "Description": "Shows sync status emblems on files and folders inside the Proton Drive sync folder"
+    }
+}

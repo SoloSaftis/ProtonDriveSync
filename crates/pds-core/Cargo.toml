@@ -1,0 +1,17 @@
+[package]
+name = "pds-core"
+description = "Proton Drive sync engine and wrapper around the official proton-drive CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pds-status.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+sha1.workspace = true
+chrono.workspace = true
+glob.workspace = true

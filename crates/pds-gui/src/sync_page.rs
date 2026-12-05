@@ -1,0 +1,598 @@
+//! Activity (what the sync is doing and the files it synced, laid out like
+//! Proton Drive's Windows app), My computer (the synced folders and the
+//! recent runs) and the sync status line in the sidebar.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::glib;
+
+use pds_core::engine::{self, Progress};
+use pds_core::history::{self, Entry};
+use pds_core::{paths, recent, util};
+
+use crate::common::{self, Ctx};
+use crate::tray::TrayHandle;
+use crate::{actions, icons, pair_dialog};
+
+thread_local! {
+    /// Set by anything that changed what the pages show.
+    static REFRESH: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Said when syncing has been paused.
+pub const PAUSED_TEXT: &str = "Syncing is paused. Click Resume sync to sync again.";
+
+/// Files listed on the Activity page (the newest of `recent.json`).
+const RECENT_SHOWN: usize = 200;
+
+/// Makes the pages update at once instead of at their next tick.
+pub fn request_refresh() {
+    REFRESH.with(|r| r.set(true));
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct PairView {
+    id: String,
+    local: std::path::PathBuf,
+    remote: String,
+    enabled: bool,
+    status: Option<String>,
+    last_success: Option<i64>,
+}
+
+/// Everything the pages show; widgets are rebuilt only when this changes.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Snapshot {
+    running: bool,
+    paused: bool,
+    progress: Option<Progress>,
+    pairs: Vec<PairView>,
+    history: Vec<Entry>,
+    /// When `recent.json` last changed.
+    recent_changed: Option<i128>,
+}
+
+impl Snapshot {
+    fn read(ctx: &Ctx) -> Snapshot {
+        let state_dir = paths::state_dir();
+        let config = pds_core::config::Config::load();
+        *ctx.config.borrow_mut() = config.clone();
+        let running = engine::is_running(&state_dir);
+        let mut history = history::load(&state_dir);
+        history.reverse();
+        history.truncate(6);
+        Snapshot {
+            running,
+            paused: config.paused,
+            progress: if running { Progress::load(&state_dir) } else { None },
+            pairs: config
+                .pairs
+                .iter()
+                .map(|pair| {
+                    let dir = pair.state_dir();
+                    PairView {
+                        id: pair.id.clone(),
+                        local: pair.local_path(),
+                        remote: pair.remote.clone(),
+                        enabled: pair.enabled,
+                        status: util::read_trimmed(&dir.join("status")),
+                        last_success: util::mtime_secs(&dir.join("last-success")),
+                    }
+                })
+                .collect(),
+            history,
+            recent_changed: util::mtime_nanos(&state_dir.join("recent.json")),
+        }
+    }
+
+    /// (`synced` | `syncing` | `failed` | `paused`, headline)
+    fn overall(&self) -> (&'static str, &'static str) {
+        let enabled = || self.pairs.iter().filter(|p| p.enabled);
+        if self.paused {
+            ("paused", if self.running { "Pausing…" } else { "Paused" })
+        } else if self.running {
+            ("syncing", "Syncing")
+        } else if enabled().count() == 0 {
+            ("paused", "No folder is synced")
+        } else if enabled().any(|p| p.status.as_deref() == Some("paused")) {
+            // resumed; the run has not reached these folders yet
+            ("syncing", "Starting…")
+        } else if enabled().any(|p| matches!(p.status.as_deref(), Some("failed") | Some("syncing"))) {
+            ("failed", "Sync failed")
+        } else if enabled().all(|p| p.status.as_deref() == Some("synced")) {
+            ("synced", "Synced")
+        } else {
+            ("syncing", "Waiting for the first sync")
+        }
+    }
+
+    fn detail(&self) -> String {
+        if self.paused && !self.running {
+            return "Your files are not being synced. Click Resume sync to sync again.".to_string();
+        }
+        if let Some(progress) = &self.progress {
+            let what = match progress.phase.as_str() {
+                "verify" => "Checking",
+                "download" => "Downloading",
+                "upload" => "Uploading",
+                _ => "Working on",
+            };
+            return if progress.detail.is_empty() {
+                format!("{what} {}", progress.item)
+            } else {
+                format!("{what} {}: {}", progress.item, progress.detail)
+            };
+        }
+        if self.running {
+            return "Working…".to_string();
+        }
+        match self.history.first() {
+            Some(last) => format!("Last sync {} · {}", common::ago(last.finished), last.summary()),
+            None => "No sync has finished yet".to_string(),
+        }
+    }
+
+    /// The short line in the sidebar, e.g. `Synced (2 minutes ago)`.
+    fn side_text(&self) -> String {
+        let (state, headline) = self.overall();
+        match self.history.first() {
+            Some(last) if state == "synced" && last.ok => format!("Synced ({})", common::ago(last.finished)),
+            _ => headline.to_string(),
+        }
+    }
+}
+
+fn pair_subtitle(pair: &PairView, running: bool, paused: bool) -> String {
+    let state = match pair.status.as_deref() {
+        _ if !pair.enabled => "not synced (turned off)",
+        _ if paused && !running => "syncing paused",
+        Some("synced") => "up to date",
+        Some("syncing") if running => "syncing",
+        Some("syncing") => "interrupted",
+        Some("failed") => "last sync failed",
+        Some("paused") => "syncing paused",
+        _ => "not synced yet",
+    };
+    let last = match pair.last_success {
+        Some(secs) => format!("last completed {}", common::local_time(secs)),
+        None => "never completed".to_string(),
+    };
+    format!("↔ {} · {state} · {last}", pair.remote)
+}
+
+/// Column widths shared by the header and the rows of the file list.
+struct Columns {
+    folder: gtk::SizeGroup,
+    size: gtk::SizeGroup,
+    time: gtk::SizeGroup,
+}
+
+fn column_label(text: &str, group: &gtk::SizeGroup, width: i32) -> gtk::Label {
+    let label = gtk::Label::builder().label(text).xalign(0.0).width_request(width).max_width_chars(16).ellipsize(gtk::pango::EllipsizeMode::End).build();
+    group.add_widget(&label);
+    label
+}
+
+/// One synced file: direction, done mark, type icon, name | folder | size | when.
+fn file_row(item: &recent::Item, columns: &Columns) -> gtk::ListBoxRow {
+    let line = gtk::Box::builder().spacing(8).margin_top(7).margin_bottom(7).margin_start(10).margin_end(10).build();
+    let exists = item.path.exists();
+    let direction = gtk::Image::builder()
+        .icon_name(if item.uploaded { icons::UPLOADED_ICON } else { icons::DOWNLOADED_ICON })
+        .tooltip_text(if item.uploaded { "Uploaded to Proton Drive" } else { "Downloaded from Proton Drive" })
+        .css_classes(["dim-label"])
+        .build();
+    let done = gtk::Image::builder().icon_name(icons::CHECK_ICON).tooltip_text("Synced").css_classes(["pd-ok"]).build();
+    let icon = gtk::Image::builder().gicon(&common::file_icon(&item.name())).pixel_size(20).build();
+    let name = gtk::Label::builder()
+        .label(item.name())
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .tooltip_text(if exists { paths::display_path(&item.path) } else { format!("{} (no longer here)", paths::display_path(&item.path)) })
+        .build();
+    if !exists {
+        name.add_css_class("dim-label");
+    }
+    let parent = item.path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let folder_name = parent.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| paths::display_path(&parent));
+    let folder_label = gtk::Label::builder()
+        .label(&folder_name)
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .max_width_chars(16)
+        .css_classes(["pd-folder-link"])
+        .build();
+    let folder = gtk::Button::builder()
+        .child(&folder_label)
+        .tooltip_text(format!("Open {}", paths::display_path(&parent)))
+        .css_classes(["flat", "pd-folder-button"])
+        .width_request(150)
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
+        .build();
+    columns.folder.add_widget(&folder);
+    folder.connect_clicked(move |_| common::open_path(&parent));
+    let size = column_label(&util::format_size(Some(item.size)), &columns.size, 80);
+    let when = column_label(&common::ago(item.time), &columns.time, 120);
+    when.set_tooltip_text(Some(&common::local_time(item.time)));
+    for widget in [direction.upcast_ref::<gtk::Widget>(), done.upcast_ref(), icon.upcast_ref(), name.upcast_ref(), folder.upcast_ref(), size.upcast_ref(), when.upcast_ref()] {
+        line.append(widget);
+    }
+    gtk::ListBoxRow::builder().child(&line).activatable(exists).build()
+}
+
+struct Inner {
+    ctx: Rc<Ctx>,
+    // Activity
+    activity: gtk::Box,
+    status_title: gtk::Label,
+    status_detail: gtk::Label,
+    status_icon: gtk::Image,
+    progress: gtk::ProgressBar,
+    sync_now: gtk::Button,
+    pause: gtk::Button,
+    problems: gtk::Box,
+    problems_text: gtk::Label,
+    files: gtk::ListBox,
+    files_stack: gtk::Stack,
+    columns: Columns,
+    shown_files: RefCell<Vec<recent::Item>>,
+    // My computer
+    computer: gtk::ScrolledWindow,
+    pairs_group: adw::PreferencesGroup,
+    history_group: adw::PreferencesGroup,
+    rows: RefCell<Vec<(adw::PreferencesGroup, adw::ActionRow)>>,
+    // sidebar
+    side: gtk::Button,
+    side_icon: gtk::Image,
+    side_label: gtk::Label,
+    shown: RefCell<Option<Snapshot>>,
+    tray: RefCell<Option<TrayHandle>>,
+}
+
+#[derive(Clone)]
+pub struct SyncPage(Rc<Inner>);
+
+impl SyncPage {
+    pub fn new(ctx: &Rc<Ctx>) -> SyncPage {
+        // --- Activity: status and buttons
+        let status_icon = gtk::Image::builder().pixel_size(16).valign(gtk::Align::Center).build();
+        let status_title = gtk::Label::builder().xalign(0.0).css_classes(["pd-activity-state"]).build();
+        let title_line = gtk::Box::builder().spacing(6).build();
+        title_line.append(&status_icon);
+        title_line.append(&status_title);
+        let page_title = gtk::Label::builder().label("Activity").xalign(0.0).css_classes(["pd-activity-title"]).build();
+        let status_detail = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .lines(2)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["pd-activity-detail"])
+            .build();
+        let status_text = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).hexpand(true).build();
+        status_text.append(&page_title);
+        status_text.append(&title_line);
+        status_text.append(&status_detail);
+        let sync_now = gtk::Button::builder().label("Sync now").valign(gtk::Align::Start).css_classes(["flat"]).build();
+        let pause = gtk::Button::builder().label("Pause sync").valign(gtk::Align::Start).css_classes(["pd-pause"]).build();
+        let header = gtk::Box::builder().spacing(8).build();
+        header.append(&status_text);
+        header.append(&sync_now);
+        header.append(&pause);
+        let progress = gtk::ProgressBar::builder().visible(false).css_classes(["pd-progress"]).build();
+
+        let problems_text = gtk::Label::builder().xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).selectable(true).build();
+        let problems = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).visible(false).css_classes(["pd-problems"]).build();
+        problems.append(&gtk::Label::builder().label("Sync errors").xalign(0.0).css_classes(["heading"]).build());
+        problems.append(&problems_text);
+
+        // --- Activity: the files
+        let columns = Columns {
+            folder: gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal),
+            size: gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal),
+            time: gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal),
+        };
+        let head = gtk::Box::builder().spacing(8).margin_start(10).margin_end(10).css_classes(["pd-table-head"]).build();
+        let name_head = gtk::Label::builder().label("Name").xalign(0.0).hexpand(true).build();
+        let folder_head = gtk::Label::builder().label("Folder").xalign(0.0).width_request(150).margin_start(4).build();
+        columns.folder.add_widget(&folder_head);
+        head.append(&name_head);
+        head.append(&folder_head);
+        head.append(&column_label("Size", &columns.size, 80));
+        head.append(&column_label("Synced", &columns.time, 120));
+        let files = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["pd-activity-list"]).build();
+        let files_scroll = gtk::ScrolledWindow::builder().child(&files).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+        let empty = adw::StatusPage::builder()
+            .icon_name("folder-symbolic")
+            .title("No files synced yet")
+            .description("Files appear here as they are uploaded to or downloaded from Proton Drive.")
+            .vexpand(true)
+            .build();
+        let files_stack = gtk::Stack::new();
+        files_stack.add_named(&files_scroll, Some("list"));
+        files_stack.add_named(&empty, Some("empty"));
+
+        let activity = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(14)
+            .margin_top(18)
+            .margin_start(24)
+            .margin_end(24)
+            .css_classes(["pd-activity"])
+            .build();
+        activity.append(&header);
+        activity.append(&progress);
+        activity.append(&problems);
+        let table = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(true).build();
+        table.append(&head);
+        table.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        table.append(&files_stack);
+        activity.append(&table);
+
+        // --- My computer
+        let host = glib::host_name().to_string();
+        let device_group = adw::PreferencesGroup::builder()
+            .title("This computer")
+            .description("Quit in the tray menu also pauses syncing; it stays paused until you click Resume sync.")
+            .build();
+        let device_row = adw::ActionRow::builder().title(glib::markup_escape_text(&host)).subtitle("The folders below are kept in sync with Proton Drive").build();
+        device_row.add_prefix(&gtk::Image::builder().icon_name("computer-symbolic").pixel_size(24).build());
+        device_group.add(&device_row);
+        let add_button = gtk::Button::builder().label("Add folder…").valign(gtk::Align::Center).build();
+        let pairs_group = adw::PreferencesGroup::builder()
+            .title("Synced folders")
+            .description(
+                "New files are downloaded from Drive and local changes are uploaded. \
+                 Deletions and renames are not carried over, and a file changed only on Drive \
+                 is not pulled over an existing local copy.",
+            )
+            .header_suffix(&add_button)
+            .build();
+        let history_group = adw::PreferencesGroup::builder().title("Recent runs").build();
+        let computer_page = adw::PreferencesPage::new();
+        computer_page.add(&device_group);
+        computer_page.add(&pairs_group);
+        computer_page.add(&history_group);
+        let computer = gtk::ScrolledWindow::builder().child(&computer_page).vexpand(true).build();
+
+        // --- sidebar line
+        let side_icon = gtk::Image::builder().pixel_size(16).build();
+        let side_label = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        let side_box = gtk::Box::builder().spacing(10).build();
+        side_box.append(&side_icon);
+        side_box.append(&side_label);
+        let side = gtk::Button::builder().child(&side_box).tooltip_text("Activity").css_classes(["flat", "pd-side-status"]).build();
+
+        let this = SyncPage(Rc::new(Inner {
+            ctx: ctx.clone(),
+            activity,
+            status_title,
+            status_detail,
+            status_icon,
+            progress,
+            sync_now,
+            pause,
+            problems,
+            problems_text,
+            files,
+            files_stack,
+            columns,
+            shown_files: RefCell::new(Vec::new()),
+            computer,
+            pairs_group,
+            history_group,
+            rows: RefCell::new(Vec::new()),
+            side,
+            side_icon,
+            side_label,
+            shown: RefCell::new(None),
+            tray: RefCell::new(None),
+        }));
+
+        {
+            let page = this.clone();
+            this.0.pause.connect_clicked(move |_| {
+                let paused = page.0.shown.borrow().as_ref().is_some_and(|s| s.paused);
+                let ctx = &page.0.ctx;
+                if paused {
+                    match actions::start_syncing(ctx) {
+                        Ok(()) => ctx.toast("Syncing resumed"),
+                        Err(e) => ctx.toast(&e),
+                    }
+                } else {
+                    actions::stop_syncing(ctx, false);
+                    ctx.toast(PAUSED_TEXT);
+                }
+                request_refresh();
+            });
+        }
+        {
+            let page = this.clone();
+            this.0.sync_now.connect_clicked(move |_| {
+                if let Err(e) = actions::sync_now() {
+                    page.0.ctx.toast(&e);
+                }
+                request_refresh();
+            });
+        }
+        {
+            let page = this.clone();
+            this.0.files.connect_row_activated(move |_, row| {
+                if let Some(item) = page.0.shown_files.borrow().get(row.index() as usize) {
+                    common::open_path(&item.path);
+                }
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            add_button.connect_clicked(move |_| pair_dialog::show(&ctx, None));
+        }
+        {
+            // the files are small and local, so this is cheap enough for the GUI thread
+            let page = this.clone();
+            let mut ticks = 0u32;
+            glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                ticks = ticks.wrapping_add(1);
+                if REFRESH.with(|r| r.replace(false)) || ticks.is_multiple_of(8) {
+                    // "2 minutes ago" moves on: the lists are redrawn every minute
+                    page.refresh(ticks.is_multiple_of(240));
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+        this.refresh(false);
+        this
+    }
+
+    pub fn activity_widget(&self) -> gtk::Box {
+        self.0.activity.clone()
+    }
+
+    pub fn computer_widget(&self) -> gtk::ScrolledWindow {
+        self.0.computer.clone()
+    }
+
+    /// The status line at the bottom of the sidebar.
+    pub fn side_widget(&self) -> gtk::Button {
+        self.0.side.clone()
+    }
+
+    pub fn attach_tray(&self, tray: Option<TrayHandle>) {
+        *self.0.tray.borrow_mut() = tray;
+        *self.0.shown.borrow_mut() = None;
+        self.refresh(false);
+    }
+
+    pub fn set_tray_storage(&self, text: &str) {
+        if let Some(tray) = self.0.tray.borrow().as_ref() {
+            tray.set_storage(text);
+        }
+    }
+
+    fn refresh(&self, redraw_times: bool) {
+        actions::reap();
+        let inner = &self.0;
+        let snapshot = Snapshot::read(&inner.ctx);
+        if !redraw_times && inner.shown.borrow().as_ref() == Some(&snapshot) {
+            return;
+        }
+        let (state, headline) = snapshot.overall();
+        let detail = snapshot.detail();
+        let icon = format!("emblem-protonsync-{state}");
+        inner.status_icon.set_icon_name(Some(&icon));
+        inner.status_title.set_label(headline);
+        inner.status_title.set_css_classes(&["pd-activity-state", &format!("pd-state-{state}")]);
+        inner.status_detail.set_label(&detail);
+        inner.status_detail.set_tooltip_text(Some(&detail));
+        inner.side_icon.set_icon_name(Some(&icon));
+        inner.side_label.set_label(&snapshot.side_text());
+        let percent = snapshot.progress.as_ref().and_then(|p| p.percent);
+        inner.progress.set_visible(snapshot.running && !snapshot.paused);
+        match percent {
+            Some(p) => inner.progress.set_fraction((p / 100.0).clamp(0.0, 1.0)),
+            None => inner.progress.pulse(),
+        }
+
+        let (label, classes): (&str, &[&str]) = match (snapshot.paused, snapshot.running) {
+            (true, true) => ("Pausing…", &["pd-pause"]),
+            (true, false) => ("Resume sync", &["suggested-action"]),
+            (false, _) => ("Pause sync", &["pd-pause"]),
+        };
+        inner.pause.set_label(label);
+        inner.pause.set_css_classes(classes);
+        inner.pause.set_sensitive(!(snapshot.paused && snapshot.running));
+        inner.sync_now.set_visible(!snapshot.paused && !snapshot.running);
+        if let Some(tray) = inner.tray.borrow().as_ref() {
+            tray.update(state, headline, &detail, snapshot.paused, snapshot.running);
+        }
+        let errors: Vec<&String> = match snapshot.history.first() {
+            Some(last) if !last.ok && !snapshot.running => last.errors.iter().take(5).collect(),
+            _ => Vec::new(),
+        };
+        inner.problems.set_visible(!errors.is_empty());
+        inner.problems_text.set_label(&errors.iter().map(|e| e.lines().next().unwrap_or("")).collect::<Vec<_>>().join("\n"));
+
+        let old = inner.shown.borrow().clone();
+        if redraw_times || old.as_ref().is_none_or(|o| o.recent_changed != snapshot.recent_changed) {
+            self.show_files();
+        }
+        let lists_changed = redraw_times
+            || old.as_ref().is_none_or(|o| {
+                o.pairs != snapshot.pairs || o.history != snapshot.history || o.running != snapshot.running || o.paused != snapshot.paused
+            });
+        if lists_changed {
+            self.show_lists(&snapshot);
+        }
+        *inner.shown.borrow_mut() = Some(snapshot);
+    }
+
+    fn show_files(&self) {
+        let inner = &self.0;
+        let mut items = recent::load(&paths::state_dir());
+        items.truncate(RECENT_SHOWN);
+        inner.files.remove_all();
+        for item in &items {
+            inner.files.append(&file_row(item, &inner.columns));
+        }
+        inner.files_stack.set_visible_child_name(if items.is_empty() { "empty" } else { "list" });
+        *inner.shown_files.borrow_mut() = items;
+    }
+
+    fn show_lists(&self, snapshot: &Snapshot) {
+        let inner = &self.0;
+        for (group, row) in inner.rows.borrow_mut().drain(..) {
+            group.remove(&row);
+        }
+        let mut rows = Vec::new();
+        for pair in &snapshot.pairs {
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&paths::display_path(&pair.local)))
+                .subtitle(glib::markup_escape_text(&pair_subtitle(pair, snapshot.running, snapshot.paused)))
+                .build();
+            let icon = match pair.status.as_deref() {
+                _ if !pair.enabled => "media-playback-pause-symbolic".to_string(),
+                _ if snapshot.paused && !snapshot.running => "emblem-protonsync-paused".to_string(),
+                Some("syncing") if !snapshot.running => "emblem-protonsync-failed".to_string(),
+                Some(status @ ("synced" | "syncing" | "failed" | "paused")) => format!("emblem-protonsync-{status}"),
+                _ => "emblem-protonsync-syncing".to_string(),
+            };
+            row.add_prefix(&gtk::Image::builder().icon_name(icon).pixel_size(24).build());
+            let open = common::icon_button("folder-open-symbolic", "Open the folder");
+            let local = pair.local.clone();
+            open.connect_clicked(move |_| common::open_path(&local));
+            row.add_suffix(&open);
+            let edit = common::icon_button("document-edit-symbolic", "Change or remove");
+            let (ctx, id) = (inner.ctx.clone(), pair.id.clone());
+            edit.connect_clicked(move |_| pair_dialog::show(&ctx, Some(&id)));
+            row.add_suffix(&edit);
+            inner.pairs_group.add(&row);
+            rows.push((inner.pairs_group.clone(), row));
+        }
+        if snapshot.history.is_empty() {
+            let row = adw::ActionRow::builder().title("No sync has finished yet").build();
+            inner.history_group.add(&row);
+            rows.push((inner.history_group.clone(), row));
+        }
+        for entry in &snapshot.history {
+            let mut subtitle = entry.summary();
+            for error in entry.errors.iter().skip(1).take(3) {
+                subtitle.push('\n');
+                subtitle.push_str(error.lines().next().unwrap_or(""));
+            }
+            let row = adw::ActionRow::builder()
+                .title(format!("{} ({})", common::local_time(entry.finished), common::ago(entry.finished)))
+                .subtitle(glib::markup_escape_text(&subtitle))
+                .subtitle_lines(4)
+                .build();
+            let icon = if entry.ok { "emblem-protonsync-synced" } else { "emblem-protonsync-failed" };
+            row.add_prefix(&gtk::Image::builder().icon_name(icon).pixel_size(16).build());
+            inner.history_group.add(&row);
+            rows.push((inner.history_group.clone(), row));
+        }
+        *inner.rows.borrow_mut() = rows;
+    }
+}
