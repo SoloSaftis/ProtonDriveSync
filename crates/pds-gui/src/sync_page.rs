@@ -10,6 +10,7 @@ use gtk::glib;
 
 use pds_core::engine::{self, Progress};
 use pds_core::history::{self, Entry};
+use pds_core::verdict::Verdict;
 use pds_core::{paths, recent, util};
 
 use crate::common::{self, Ctx};
@@ -52,6 +53,8 @@ struct Snapshot {
     history: Vec<Entry>,
     /// When `recent.json` last changed.
     recent_changed: Option<i128>,
+    /// The answer to "is everything synced?", worked out in the background.
+    verdict: Option<Verdict>,
 }
 
 impl Snapshot {
@@ -84,11 +87,30 @@ impl Snapshot {
                 .collect(),
             history,
             recent_changed: util::mtime_nanos(&state_dir.join("recent.json")),
+            verdict: None,
         }
     }
 
-    /// (`synced` | `syncing` | `failed` | `paused`, headline)
-    fn overall(&self) -> (&'static str, &'static str) {
+    /// (`synced` | `syncing` | `failed` | `paused`, headline): the run's state
+    /// for the icon and the answer to "is everything synced?" as the headline.
+    fn overall(&self) -> (&'static str, String) {
+        let (state, headline) = self.run_state();
+        let Some(verdict) = &self.verdict else { return (state, headline.to_string()) };
+        if self.paused && self.running {
+            return (state, headline.to_string()); // Pausing…
+        }
+        let state = match state {
+            "paused" => "paused",
+            _ if verdict.synced => "synced",
+            // the last run went well, but changes wait for the next one
+            "synced" => "syncing",
+            other => other,
+        };
+        (state, verdict.headline.clone())
+    }
+
+    /// What the runs say, before the verdict is known.
+    fn run_state(&self) -> (&'static str, &'static str) {
         let enabled = || self.pairs.iter().filter(|p| p.enabled);
         if self.paused {
             ("paused", if self.running { "Pausing…" } else { "Paused" })
@@ -109,6 +131,20 @@ impl Snapshot {
     }
 
     fn detail(&self) -> String {
+        let Some(verdict) = &self.verdict else { return self.run_detail() };
+        let mut text = verdict.detail.clone();
+        if let Some(secs) = verdict.last_complete {
+            text.push_str(&format!(" Last complete sync {}.", common::ago(secs)));
+        }
+        if self.running {
+            text.push('\n');
+            text.push_str(&self.run_detail());
+        }
+        text
+    }
+
+    /// What the run is doing now, or how the last one went.
+    fn run_detail(&self) -> String {
         if self.paused && !self.running {
             return "Your files are not being synced. Click Resume sync to sync again.".to_string();
         }
@@ -119,6 +155,9 @@ impl Snapshot {
                 "upload" => "Uploading",
                 _ => "Working on",
             };
+            if progress.phase == "check" {
+                return format!("Comparing {} with Drive ({})", progress.item, progress.detail);
+            }
             return if progress.detail.is_empty() {
                 format!("{what} {}", progress.item)
             } else {
@@ -137,9 +176,13 @@ impl Snapshot {
     /// The short line in the sidebar, e.g. `Synced (2 minutes ago)`.
     fn side_text(&self) -> String {
         let (state, headline) = self.overall();
-        match self.history.first() {
-            Some(last) if state == "synced" && last.ok => format!("Synced ({})", common::ago(last.finished)),
-            _ => headline.to_string(),
+        match (&self.verdict, self.history.first()) {
+            (Some(v), _) if v.synced => match v.last_complete {
+                Some(secs) => format!("Synced ({})", common::ago(secs)),
+                None => "Synced".to_string(),
+            },
+            (None, Some(last)) if state == "synced" && last.ok => format!("Synced ({})", common::ago(last.finished)),
+            _ => headline,
         }
     }
 }
@@ -251,6 +294,10 @@ struct Inner {
     side_label: gtk::Label,
     shown: RefCell<Option<Snapshot>>,
     tray: RefCell<Option<TrayHandle>>,
+    // the verdict, worked out off the GUI thread
+    verdict: RefCell<Option<Verdict>>,
+    checking: Cell<bool>,
+    checked: Cell<Option<std::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -269,7 +316,7 @@ impl SyncPage {
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .lines(2)
+            .lines(3)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["pd-activity-detail"])
             .build();
@@ -391,6 +438,9 @@ impl SyncPage {
             side_label,
             shown: RefCell::new(None),
             tray: RefCell::new(None),
+            verdict: RefCell::new(None),
+            checking: Cell::new(false),
+            checked: Cell::new(None),
         }));
 
         {
@@ -476,7 +526,9 @@ impl SyncPage {
     fn refresh(&self, redraw_times: bool) {
         actions::reap();
         let inner = &self.0;
-        let snapshot = Snapshot::read(&inner.ctx);
+        let mut snapshot = Snapshot::read(&inner.ctx);
+        self.check_verdict(&snapshot);
+        snapshot.verdict = inner.verdict.borrow().clone();
         if !redraw_times && inner.shown.borrow().as_ref() == Some(&snapshot) {
             return;
         }
@@ -484,7 +536,7 @@ impl SyncPage {
         let detail = snapshot.detail();
         let icon = format!("emblem-protonsync-{state}");
         inner.status_icon.set_icon_name(Some(&icon));
-        inner.status_title.set_label(headline);
+        inner.status_title.set_label(&headline);
         inner.status_title.set_css_classes(&["pd-activity-state", &format!("pd-state-{state}")]);
         inner.status_detail.set_label(&detail);
         inner.status_detail.set_tooltip_text(Some(&detail));
@@ -507,7 +559,7 @@ impl SyncPage {
         inner.pause.set_sensitive(!(snapshot.paused && snapshot.running));
         inner.sync_now.set_visible(!snapshot.paused && !snapshot.running);
         if let Some(tray) = inner.tray.borrow().as_ref() {
-            tray.update(state, headline, &detail, snapshot.paused, snapshot.running);
+            tray.update(state, &headline, &detail, snapshot.paused, snapshot.running);
         }
         let errors: Vec<&String> = match snapshot.history.first() {
             Some(last) if !last.ok && !snapshot.running => last.errors.iter().take(5).collect(),
@@ -528,6 +580,37 @@ impl SyncPage {
             self.show_lists(&snapshot);
         }
         *inner.shown.borrow_mut() = Some(snapshot);
+    }
+
+    /// Works out the verdict again every few seconds, and at once when the
+    /// runs' state changed (it walks the synced folders, so off the GUI thread).
+    fn check_verdict(&self, snapshot: &Snapshot) {
+        let inner = &self.0;
+        if inner.checking.get() {
+            return;
+        }
+        let changed = inner.shown.borrow().as_ref().is_none_or(|old| {
+            old.running != snapshot.running || old.paused != snapshot.paused || old.pairs != snapshot.pairs
+        });
+        if !changed && inner.checked.get().is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        inner.checking.set(true);
+        let config = inner.ctx.config.borrow().clone();
+        let page = self.clone();
+        common::run_bg(
+            move || pds_core::verdict::check(&config, &paths::state_dir(), util::now_secs()),
+            move |verdict| {
+                let inner = &page.0;
+                inner.checking.set(false);
+                inner.checked.set(Some(std::time::Instant::now()));
+                let new = Some(verdict);
+                if *inner.verdict.borrow() != new {
+                    *inner.verdict.borrow_mut() = new;
+                    request_refresh();
+                }
+            },
+        );
     }
 
     fn show_files(&self) {

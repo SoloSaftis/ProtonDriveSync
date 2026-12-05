@@ -192,7 +192,7 @@ impl Meter {
         inner.left.set_visible(true);
         let over = share.is_some_and(|s| s >= 1.0) && left.as_deref().is_some_and(|l| l.contains("over"));
         inner.left.set_css_classes(if over { &["pd-storage-left", "pd-storage-over"] } else { &["pd-storage-left"] });
-        inner.left.set_label(&left.unwrap_or_else(|| "Choose your plan in Account to see what's left".to_string()));
+        inner.left.set_label(&left.unwrap_or_else(|| "Enter your plan's storage in Account to see what's left".to_string()));
         let mut tooltip = format!(
             "My files {} · Photos {}\nMeasured {}",
             storage::short_size(usage.my_files),

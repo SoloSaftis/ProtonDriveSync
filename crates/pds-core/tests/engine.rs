@@ -147,6 +147,7 @@ fn first_run_downloads_everything_and_uploads_nothing() {
     assert!(w.local("EmptyRemote").is_dir());
     assert!(!w.calls().contains("upload"), "{}", w.calls());
     assert!(w.log_text().contains("first run"));
+    assert!(!w.state().join("round-progress").exists() && !w.state().join("round.json").exists());
 
     assert_eq!(w.status(), "synced");
     assert_eq!(World::read(w.state().join("root")).trim(), w.local("").display().to_string().trim_end_matches('/'));
@@ -588,4 +589,93 @@ fn an_interrupted_first_run_stays_a_first_run() {
     assert_eq!(w.calls().matches("filesystem upload").count(), 0, "{}", w.calls());
     assert_eq!(count_calls(&w, "filesystem download", "A"), 1);
     assert_eq!(w.status(), "synced");
+}
+
+fn uploaded_files(w: &World) -> Vec<String> {
+    let text = fs::read_to_string(w.root.join("ctl/uploaded")).unwrap_or_default();
+    let mut files: Vec<String> = text.lines().map(str::to_string).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_folder_filled_before_the_first_sync_is_compared_with_drive() {
+    // never synced, and the local folder already holds copies of Drive (an
+    // older setup filled it): only what is missing or different goes up
+    let w = World::new("adopt");
+    for (rel, text) in [
+        ("Docs/same.txt", "same"),
+        ("Docs/deep/same2.txt", "same2"),
+        ("Docs/old.txt", "uploaded in 2024"),
+        ("Docs/edited.txt", "v1"),
+        ("Docs/bigger.txt", "a"),
+        ("Photos/p.jpg", "jpeg"),
+        ("top.txt", "top"),
+    ] {
+        World::put(w.remote(rel), text);
+        World::put(w.local(rel), text);
+    }
+    w.ctl("no-sha1", "old.txt\n");
+    World::put(w.local("Docs/edited.txt"), "v2"); // same size, other content
+    World::put(w.local("Docs/bigger.txt"), "abc");
+    World::put(w.local("Docs/new.txt"), "new");
+    World::put(w.local("Docs/deep/new2.txt"), "new2");
+    World::put(w.local("New/n.txt"), "n");
+    World::put(w.local("New/inner/m.txt"), "m");
+    fs::create_dir_all(w.local("Docs/empty")).unwrap();
+    fs::create_dir_all(w.remote("Photos/already")).unwrap();
+    fs::create_dir_all(w.local("Photos/already")).unwrap();
+
+    // files changed in the second of a check count as changed after it
+    World::tick();
+
+    // New breaks off: Docs and Photos are done and green, New is not
+    w.ctl("fail-upload", "New\n");
+    let outcome = w.run_one();
+    assert!(!outcome.ok, "{}", w.log_text());
+    assert!(w.log_text().contains("comparing with Drive first"), "{}", w.log_text());
+    assert!(w.log_text().contains("Docs: 3 file(s) already on Drive, 4 file(s) and 1 empty folder(s) to upload"), "{}", w.log_text());
+    assert_eq!(uploaded_files(&w), ["Docs/bigger.txt", "Docs/deep/new2.txt", "Docs/edited.txt", "Docs/new.txt"]);
+    assert_eq!(World::read(w.remote("Docs/edited.txt")), "v2");
+    assert_eq!(World::read(w.remote("Docs/bigger.txt")), "abc");
+    assert!(w.remote("Docs/empty").is_dir());
+    assert_eq!(count_calls(&w, "filesystem upload", "Photos"), 0, "{}", w.calls());
+    assert_eq!(count_calls(&w, "filesystem upload", "top.txt"), 0, "{}", w.calls());
+    assert_eq!(outcome.uploaded, 4);
+    // the Drive folder New is missing, so nothing below it is listed
+    assert!(!w.calls().contains("list /my-files/New"), "{}", w.calls());
+
+    let roots = pds_core::status::read_roots(&w.state());
+    assert_eq!(roots.len(), 1);
+    let (root, params) = (&roots[0].path, &roots[0].params);
+    let round = params.round.as_ref().expect("the round's progress is written");
+    for name in ["Docs", "Photos", "top.txt"] {
+        assert!(round.contains_key(std::ffi::OsStr::new(name)), "{name}: {round:?}");
+    }
+    assert!(!round.contains_key(std::ffi::OsStr::new("New")));
+    assert!(params.synced_until.is_none());
+    use pds_core::status::{path_state, State};
+    let now = pds_core::util::now_secs();
+    assert_eq!(path_state(root, &w.local("Docs/deep"), params, now), Some(State::Synced));
+    assert_eq!(path_state(root, &w.local("Photos"), params, now), Some(State::Synced));
+    assert_eq!(path_state(root, &w.local("New"), params, now), Some(State::Failed));
+    assert_eq!(path_state(root, &w.local("New/inner/m.txt"), params, now), Some(State::Failed));
+
+    // the next run sends only New; then the first sync is complete
+    w.ctl("fail-upload", "");
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert_eq!(World::read(w.remote("New/inner/m.txt")), "m");
+    assert_eq!(count_calls(&w, "filesystem upload", "Docs"), 1, "{}", w.calls());
+    assert!(!w.state().join("round-progress").exists());
+    assert!(w.state().join("synced-until").exists());
+    let roots = pds_core::status::read_roots(&w.state());
+    let now = pds_core::util::now_secs();
+    assert_eq!(path_state(&roots[0].path, &w.local("New"), &roots[0].params, now), Some(State::Synced));
+
+    // and nothing is sent again after that
+    World::tick();
+    let uploads = w.calls().matches("filesystem upload").count();
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(w.calls().matches("filesystem upload").count(), uploads);
 }

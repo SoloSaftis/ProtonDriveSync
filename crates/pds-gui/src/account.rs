@@ -25,6 +25,25 @@ fn plan_label(gb: u64) -> String {
     }
 }
 
+/// The plan's storage typed as a number and a unit: (number, in TB).
+fn plan_amount(gb: u64) -> (f64, bool) {
+    // TB when it reads exactly with two decimals (1.5 TB), GB otherwise
+    if gb >= 1024 && (gb * 100).is_multiple_of(1024) {
+        (gb as f64 / 1024.0, true)
+    } else {
+        (gb as f64, false)
+    }
+}
+
+/// GB from a typed number and unit (TB may have decimals: 1.5 TB is 1536 GB).
+fn plan_gb(number: f64, tb: bool) -> u64 {
+    let gb = if tb { number * 1024.0 } else { number };
+    gb.max(0.0).round() as u64
+}
+
+/// The largest plan size that can be typed: 1024 TB.
+const PLAN_MAX_GB: f64 = 1024.0 * 1024.0;
+
 pub fn page(ctx: &Rc<Ctx>, meter: &Meter) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::new();
 
@@ -70,7 +89,7 @@ pub fn page(ctx: &Rc<Ctx>, meter: &Meter) -> adw::PreferencesPage {
         .title("Storage")
         .description(
             "Measured through Proton's CLI, items in the trash included. Proton's CLI cannot tell \
-             your plan's size, so choose it below to see how much space is left.",
+             your plan's size, so type it below (or pick a plan) to see how much space is left.",
         )
         .header_suffix(&refresh)
         .build();
@@ -82,23 +101,42 @@ pub fn page(ctx: &Rc<Ctx>, meter: &Meter) -> adw::PreferencesPage {
     total_row.add_suffix(&bar);
     let files_row = adw::ActionRow::builder().title("My files").build();
     let photos_row = adw::ActionRow::builder().title("Photos").build();
-    let mut plans: Vec<u64> = PLAN_SIZES_GB.to_vec();
+    // the plan's storage: typed, in GB or TB, or picked from Proton's plans
     let current = ctx.config.borrow().storage_plan_gb;
-    if !plans.contains(&current) {
-        plans.push(current);
-        plans.sort_unstable();
-    }
-    let labels: Vec<String> = plans.iter().map(|gb| plan_label(*gb)).collect();
-    let plan_row = adw::ComboRow::builder()
+    let (number, tb) = plan_amount(current);
+    let amount_row = adw::SpinRow::builder()
         .title("Your plan's storage")
-        .subtitle("As shown on account.proton.me")
+        .subtitle("Type the amount shown on account.proton.me (0 = not set)")
+        .adjustment(&gtk::Adjustment::new(number, 0.0, PLAN_MAX_GB, 1.0, 10.0, 0.0))
+        .digits(if tb { 2 } else { 0 })
+        .numeric(true)
+        .update_policy(gtk::SpinButtonUpdatePolicy::IfValid)
+        .build();
+    let unit = gtk::DropDown::from_strings(&["GB", "TB"]);
+    unit.set_selected(tb as u32);
+    unit.set_valign(gtk::Align::Center);
+    unit.set_tooltip_text(Some("Unit"));
+    amount_row.add_suffix(&unit);
+    let presets: Vec<u64> = PLAN_SIZES_GB.iter().copied().filter(|gb| *gb > 0).collect();
+    let mut labels = vec!["Another amount (typed above)".to_string()];
+    labels.extend(presets.iter().map(|gb| plan_label(*gb)));
+    let plan_row = adw::ComboRow::builder()
+        .title("Pick a Proton plan")
+        .subtitle("Or choose one of Proton's plan sizes")
         .model(&gtk::StringList::new(&labels.iter().map(String::as_str).collect::<Vec<_>>()))
-        .selected(plans.iter().position(|gb| *gb == current).unwrap_or(0) as u32)
+        .selected(presets.iter().position(|gb| *gb == current).map_or(0, |i| i + 1) as u32)
         .build();
     let upgrade = adw::ActionRow::builder().title("Get more storage").subtitle("Proton Drive's plans").activatable(true).build();
     upgrade.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
     upgrade.connect_activated(|_| common::open_uri(UPGRADE_URL));
-    for row in [total_row.upcast_ref::<gtk::Widget>(), files_row.upcast_ref(), photos_row.upcast_ref(), plan_row.upcast_ref(), upgrade.upcast_ref()] {
+    for row in [
+        total_row.upcast_ref::<gtk::Widget>(),
+        files_row.upcast_ref(),
+        photos_row.upcast_ref(),
+        amount_row.upcast_ref(),
+        plan_row.upcast_ref(),
+        upgrade.upcast_ref(),
+    ] {
         space.add(row);
     }
     page.add(&space);
@@ -140,15 +178,73 @@ pub fn page(ctx: &Rc<Ctx>, meter: &Meter) -> adw::PreferencesPage {
         let meter = meter.clone();
         refresh.connect_clicked(move |_| meter.measure(true));
     }
-    {
-        let (ctx, meter) = (ctx.clone(), meter.clone());
-        plan_row.connect_selected_notify(move |row| {
-            let gb = plans.get(row.selected() as usize).copied().unwrap_or(0);
+    // typed amount, unit and plan list follow each other; `busy` stops the echo
+    let busy = Rc::new(std::cell::Cell::new(false));
+    let save = {
+        let (ctx, meter, amount_row, unit, plan_row, busy) =
+            (ctx.clone(), meter.clone(), amount_row.clone(), unit.clone(), plan_row.clone(), busy.clone());
+        let presets = presets.clone();
+        move || {
+            if busy.get() {
+                return;
+            }
+            let tb = unit.selected() == 1;
+            amount_row.set_digits(if tb { 2 } else { 0 });
+            let gb = plan_gb(amount_row.value(), tb);
+            busy.set(true);
+            plan_row.set_selected(presets.iter().position(|p| *p == gb).map_or(0, |i| i + 1) as u32);
+            busy.set(false);
             if ctx.config.borrow().storage_plan_gb != gb {
                 ctx.update_config(|c| c.storage_plan_gb = gb);
                 meter.changed();
             }
+        }
+    };
+    {
+        let save = save.clone();
+        amount_row.connect_value_notify(move |_| save());
+    }
+    {
+        let save = save.clone();
+        unit.connect_selected_notify(move |_| save());
+    }
+    {
+        let (amount_row, unit, busy) = (amount_row.clone(), unit.clone(), busy.clone());
+        plan_row.connect_selected_notify(move |row| {
+            if busy.get() || row.selected() == 0 {
+                return; // "another amount": the typed one stays
+            }
+            let Some(gb) = presets.get(row.selected() as usize - 1).copied() else { return };
+            let (number, tb) = plan_amount(gb);
+            busy.set(true);
+            unit.set_selected(tb as u32);
+            amount_row.set_digits(if tb { 2 } else { 0 });
+            amount_row.set_value(number);
+            busy.set(false);
+            save();
         });
     }
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_plan_sizes() {
+        assert_eq!(plan_amount(0), (0.0, false));
+        assert_eq!(plan_amount(200), (200.0, false));
+        assert_eq!(plan_amount(1024), (1.0, true));
+        assert_eq!(plan_amount(1536), (1.5, true));
+        assert_eq!(plan_amount(1500), (1500.0, false), "not exact in TB");
+        assert_eq!(plan_gb(1.5, true), 1536);
+        assert_eq!(plan_gb(3.0, true), 3072);
+        assert_eq!(plan_gb(750.0, false), 750);
+        assert_eq!(plan_gb(-3.0, false), 0);
+        for gb in [0, 5, 20, 200, 500, 1024, 1500, 1536, 2048, 10240, 123_456] {
+            let (number, tb) = plan_amount(gb);
+            assert_eq!(plan_gb(number, tb), gb, "{gb} GB survives being shown and read back");
+        }
+    }
 }

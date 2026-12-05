@@ -96,7 +96,7 @@ pub fn status(config: &Config, roots: &[Root], remote: &str, now: i64) -> FileSt
         // never synced yet
         None => return FileStatus::Local(if config.paused { State::Paused } else { State::Syncing }),
     };
-    match pds_status::path_state(&local, &params, now) {
+    match pds_status::path_state(&root, &local, &params, now) {
         Some(state) => FileStatus::Local(state),
         None => FileStatus::Excluded,
     }

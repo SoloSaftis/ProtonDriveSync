@@ -28,9 +28,14 @@ out like Proton Drive's Windows and macOS apps.
   click **Sync now**. New files on Drive come down, new and changed files on
   this computer go up. Pause and resume at any time; a long first sync picks
   up where it stopped.
+- **Answers "is everything synced?" at a glance.** The top of the Activity
+  page, the sidebar, the tray and `proton-drive-sync status` say either
+  **Everything is synced** or **Not synced yet** / **Not synced**, and why
+  (for example "12 files here are not on Proton Drive yet").
 - **Shows the state everywhere.** Green when synced, blue while syncing,
   grey when paused, red when something failed: in the window, in the tray,
-  and on KDE Plasma on your files and folders in Dolphin.
+  and on KDE Plasma on your files and folders in Dolphin. A folder only turns
+  green once everything in it is really on Drive.
 - **Activity:** the files synced most recently, with a download or upload
   arrow, folder, size and when; click a file to open it.
 - **My files:** browse your Drive, with each item's sync state. Download,
@@ -42,7 +47,8 @@ out like Proton Drive's Windows and macOS apps.
 - **Trash:** restore or delete permanently.
 - **Several folders:** sync more than one folder, each both ways, upload only
   or download only, with names to skip (like `node_modules` or `*.iso`).
-- **Storage meter** in the corner, and your account on the Account page.
+- **Storage meter** in the corner. Type your plan's storage (in GB or TB) on
+  the Account page, or pick one of Proton's plans, to see what's left.
 
 <div align="center">
 <img src="assets/screenshots/my-files.png" alt="My files: the folders on Drive, each marked Synced" width="410">
@@ -132,7 +138,8 @@ To see what the installer would do without changing anything:
 3. **The first sync** downloads everything on Drive that isn't on this
    computer yet. With a lot of data this can take hours; you can keep
    working, pause, or shut down, and the next sync carries on where it
-   stopped. The folder turns green when everything is in sync.
+   stopped. The top of the Activity page says how far it is ("3 of 12 items
+   done"), and each folder in Dolphin turns green as soon as it is done.
 
 ## Using it
 
@@ -145,8 +152,8 @@ To see what the installer would do without changing anything:
 | **Shared with me** | Files others share with you, and invitations. |
 | **Trash** | Restore, delete permanently, empty the trash. |
 | **Settings** | How often to sync, notifications, tray icon at login, where downloads go, the CLI. |
-| **Account** | Who is signed in, storage used, your plan's size, sign out. |
 | **Help** | Proton's guides, the log folder, and diagnostic info to copy into a bug report. |
+| **Your account** (bottom of the sidebar) | A menu with **Account and storage** (who is signed in, storage used, type your plan's size, sign out), **About**, Open Drive in the browser, Sign out and Quit. |
 
 **The tray icon** shows the state and has Sync now, Pause syncing and Quit.
 Closing the window keeps the app in the tray. **Quit** pauses syncing until
@@ -157,7 +164,7 @@ you open the app again and click **Resume sync**.
 | | |
 |---|---|
 | 🟢 Synced | Everything is on Drive and on this computer. |
-| 🔵 Syncing | A sync is running. |
+| 🔵 Syncing | A sync is running, or changes are waiting for the next one. |
 | ⚪ Paused | Syncing is paused. |
 | 🔴 Sync failed | The last sync had a problem; the Activity page says what. |
 
@@ -170,10 +177,16 @@ the
 (Ubuntu and Fedora have it already or in their extension apps); without it,
 closing the window quits.
 
+**Are we all synced?** Look at the top of the Activity page (or the line under
+the sidebar): **Everything is synced** means every file here is on Drive and
+the last check of Drive went well; otherwise it says what is missing and when
+it will be done. From a terminal, the first line of `proton-drive-sync status`
+gives the same answer (✔ or ✘).
+
 **From a terminal**, `proton-drive-sync` does the same as the window:
 
 ```sh
-proton-drive-sync status      # what each folder is doing
+proton-drive-sync status      # ✔ Everything is synced, or ✘ and why; then each folder
 proton-drive-sync             # sync now
 proton-drive-sync pause       # pause syncing (resume: proton-drive-sync resume)
 proton-drive-sync help        # everything else
@@ -197,6 +210,14 @@ What Proton's CLI cannot do yet, so this app can't either:
 - A file changed **only on Drive** (for example on your phone) is not
   downloaded again over the copy on this computer. Download it from **My
   files** to replace it.
+
+**Before the first complete sync**, the folder on this computer may already
+hold copies of what is on Drive (a folder you filled before, or an earlier
+setup). Every file is then compared with its copy on Drive (name, size and,
+when Drive knows it, the SHA-1 checksum) and only what is missing or
+different is uploaded. Files uploaded to Drive long ago have no checksum on
+Drive; those count as the same when the name and size match. Without this
+check, Proton's CLI would upload all of those again as new versions.
 
 If a sync stops in the middle of a download (a crash, a power cut), files
 that may be incomplete are compared with Drive before anything is uploaded;
@@ -224,13 +245,20 @@ scripts/install.sh --uninstall
 This removes the app, the background sync and the tray icon. Your files, your
 settings (`~/.config/proton-drive-sync`) and your Proton login are left as
 they are; it prints the command to remove the Dolphin plugin too. To sign out
-of Proton first, use **Account → Sign out**.
+of Proton first, use **Sign out** in the account menu at the bottom of the sidebar.
 
 ## Questions and problems
 
 **The folder stays blue (syncing) for a long time.** The first sync of a big
-Drive takes hours. The Activity page shows what is being downloaded or
-uploaded right now. Pausing or restarting doesn't lose progress.
+Drive takes hours. The Activity page says how many items are done and shows
+what is being downloaded, compared with Drive or uploaded right now. Folders
+that are done turn green while the rest is still going. Pausing or restarting
+doesn't lose progress.
+
+**It uploads files that are already on Drive.** Only files that are missing
+on Drive or differ from it are uploaded; the Activity page shows "Comparing
+… with Drive" while it checks. A file you changed on this computer becomes a
+new version on Drive.
 
 **It says "Not signed in".** Proton's sessions expire now and then. Open the
 window and sign in again; nothing is lost.

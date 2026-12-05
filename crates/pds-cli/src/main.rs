@@ -124,8 +124,14 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
             })
         })
         .collect();
+    let verdict = pds_core::verdict::check(&config, &state_dir, util::now_secs());
     if json {
         let doc = serde_json::json!({
+            "synced": verdict.synced,
+            "verdict": verdict.headline,
+            "verdict_detail": verdict.detail,
+            "waiting": verdict.waiting,
+            "last_complete_sync": verdict.last_complete,
             "running": running,
             "paused": config.paused,
             "timer_enabled": systemd::timer_enabled(),
@@ -137,6 +143,13 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
         println!("{}", serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?);
         return Ok(ExitCode::SUCCESS);
     }
+    // the answer first: are we all synced?
+    println!("{} {}", if verdict.synced { "✔" } else { "✘" }, verdict.headline);
+    println!("  {}", verdict.detail);
+    if let Some(secs) = verdict.last_complete {
+        println!("  Last complete sync: {}", local_time(secs));
+    }
+    println!();
     println!(
         "{}{}",
         if running { "A sync is running." } else { "No sync is running." },

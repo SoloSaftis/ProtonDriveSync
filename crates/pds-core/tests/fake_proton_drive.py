@@ -8,7 +8,10 @@ FAKE_REMOTE is a directory that plays the Drive ("my-files" inside it is
   fail-upload     (lines)        top-level names whose upload fails
   login-done      (file exists)  lets a waiting `auth login` finish
   slow            (a number)     seconds each download and upload takes
+  no-sha1         (lines)        file names Drive states no SHA-1 for (uploaded
+                                 long ago); an upload gives them one
   calls           (appended)     one line per invocation
+  uploaded        (appended)     each file an upload sent, relative to the staging folder
 """
 import hashlib
 import json
@@ -58,13 +61,16 @@ def node(path):
         return {"uid": "uid-" + name, "name": {"ok": True, "value": name}, "type": "folder"}
     with open(path, "rb") as f:
         data = f.read()
+    digests = {"sha1": hashlib.sha1(data).hexdigest(), "sha1Verified": False}
+    if name in ctl_lines("no-sha1"):
+        digests = {"sha1Verified": False}
     return {
         "uid": "uid-" + name,
         "name": {"ok": True, "value": name},
         "type": "file",
         "activeRevision": {
             "claimedSize": len(data),
-            "claimedDigests": {"sha1": hashlib.sha1(data).hexdigest(), "sha1Verified": False},
+            "claimedDigests": digests,
         },
     }
 
@@ -157,6 +163,13 @@ def main(argv):
             print(f"Failed to upload {name}: quota exceeded")
             return 0  # the real CLI's exit status is not relied on
         count = merge(src, os.path.join(local_of(parent), name), overwrite=True)
+        with open(os.path.join(CTL, "uploaded"), "a") as f:
+            base = os.path.dirname(src)
+            for dirpath, _, files in os.walk(src):
+                for n in sorted(files):
+                    f.write(os.path.relpath(os.path.join(dirpath, n), base) + "\n")
+            if os.path.isfile(src):
+                f.write(name + "\n")
         print("Transfer summary:")
         print(f"  Uploaded: {count} items")
         return 0

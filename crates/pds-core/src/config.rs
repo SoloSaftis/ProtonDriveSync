@@ -327,8 +327,10 @@ mod tests {
 
     #[test]
     fn overlap_checks() {
-        let mut c = Config::default();
-        c.pairs = vec![pair("a", "/data/a", "/my-files/A"), pair("b", "/data/b", "/my-files/B")];
+        let mut c = Config {
+            pairs: vec![pair("a", "/data/a", "/my-files/A"), pair("b", "/data/b", "/my-files/B")],
+            ..Config::default()
+        };
         assert!(c.check_pairs().is_ok());
         c.pairs[1].local = "/data/a/sub".into();
         assert!(c.check_pairs().unwrap_err().contains("local folders"));
@@ -346,9 +348,11 @@ mod tests {
     fn round_trip() {
         let dir = util::test_dir("config");
         let file = dir.join("sub/config.json");
-        let mut c = Config::default();
-        c.pairs = vec![Pair { direction: Direction::UploadOnly, ..pair("a", "~/A", "/my-files/A") }];
-        c.paused = true;
+        let mut c = Config {
+            pairs: vec![Pair { direction: Direction::UploadOnly, ..pair("a", "~/A", "/my-files/A") }],
+            paused: true,
+            ..Config::default()
+        };
         c.save_to(&file).unwrap();
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.contains("\"upload-only\""), "{text}");

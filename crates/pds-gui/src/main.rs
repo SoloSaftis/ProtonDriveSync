@@ -68,7 +68,9 @@ fn save_screenshot(window: &adw::ApplicationWindow, file: &str) -> Result<(), St
 
 /// The pages, in the sidebar's order (Proton's Windows app has Activity, My
 /// computer, Photos, Shared with me, Settings, Account, About and Help; My
-/// files and Trash are the Drive browser this app adds).
+/// files and Trash are the Drive browser this app adds). Account and About
+/// are opened from the account menu at the bottom of the sidebar instead
+/// (`IN_MENU`), so they are not listed twice.
 const PAGES: [(&str, &str, &str); 10] = [
     ("sync", "Activity", "user-home-symbolic"),
     ("computer", "My computer", "computer-symbolic"),
@@ -81,6 +83,10 @@ const PAGES: [(&str, &str, &str); 10] = [
     ("about", "About", "help-about-symbolic"),
     ("help", "Help", icons::HELP_ICON),
 ];
+
+/// Pages reached through the account menu: their rows in the sidebar's list
+/// are hidden, so when one is open no visible row is selected.
+const IN_MENU: [&str; 2] = ["account", "about"];
 
 /// Shows the synced folders' own state in the file manager at once (their
 /// sidebar and folder icons), as the sync engine last left it.
@@ -144,10 +150,11 @@ fn build_window(app: &adw::Application, options: &Options) {
             .build(),
     );
     let nav = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Browse).css_classes(["pd-nav"]).build();
-    for (_, title, icon) in PAGES {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.append(&gtk::Image::from_icon_name(icon));
-        row.append(&gtk::Label::new(Some(title)));
+    for (name, title, icon) in PAGES {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        line.append(&gtk::Image::from_icon_name(icon));
+        line.append(&gtk::Label::new(Some(title)));
+        let row = gtk::ListBoxRow::builder().child(&line).visible(!IN_MENU.contains(&name)).build();
         nav.append(&row);
     }
     {
@@ -155,11 +162,11 @@ fn build_window(app: &adw::Application, options: &Options) {
         let (stack, page_title, files, photos, shared, trash) =
             (stack.clone(), page_title.clone(), files.clone(), photos.clone(), shared.clone(), trash.clone());
         nav.connect_row_selected(move |_, row| {
-            let Some((name, title, _)) = row.and_then(|r| PAGES.get(r.index() as usize)) else { return };
+            let Some((name, title, _)) = row.and_then(|r| PAGES.get(r.index() as usize).copied()) else { return };
             stack.set_visible_child_name(name);
             // Activity has its own large title, as in Proton's app
-            page_title.set_label(if *name == "sync" { "" } else { title });
-            match *name {
+            page_title.set_label(if name == "sync" { "" } else { title });
+            match name {
                 "files" => files.ensure_loaded(),
                 "photos" => photos.ensure_loaded(),
                 "shared" => shared.ensure_loaded(),
@@ -182,6 +189,7 @@ fn build_window(app: &adw::Application, options: &Options) {
     account_box.append(&avatar);
     account_box.append(&account_mail);
     let menu = gio::Menu::new();
+    menu.append(Some("Account and storage"), Some("app.account"));
     menu.append(Some("Open Drive in the browser"), Some("app.open-web"));
     menu.append(Some("Sign out"), Some("app.sign-out"));
     let app_section = gio::Menu::new();

@@ -16,6 +16,7 @@ pub mod recent;
 pub mod storage;
 pub mod systemd;
 pub mod util;
+pub mod verdict;
 
 pub use pds_status as status;
 
