@@ -192,6 +192,7 @@ gives the same answer (✔ or ✘).
 ```sh
 proton-drive-sync status      # ✔ Everything is synced, or ✘ and why; then each folder
 proton-drive-sync             # sync now
+proton-drive-sync --full      # sync now, and look through every Drive folder again
 proton-drive-sync pause       # pause syncing (resume: proton-drive-sync resume)
 proton-drive-sync help        # everything else
 ```
@@ -206,6 +207,31 @@ Each sync, for each synced folder:
    sync. A changed file becomes a new version on Drive; older versions stay
    in Drive's version history.
 
+**A sync does not go through all of Drive each time.** Drive keeps a running
+count and size for every folder, and one question reads them. The app
+remembers those numbers for the synced folder and for each folder at its top
+level, as they were when this computer had everything in them. A sync asks
+for the numbers first: if they are what they were, Drive has nothing new and
+the sync is done in a few seconds. If they changed, only the top-level
+folders whose numbers changed are looked through. What the app uploads itself
+is counted, so its own uploads do not make the next sync look again.
+
+A rename or a move on Drive, and a file brought back from Drive's trash,
+leave those numbers as they were. So every folder is still looked through
+once a day, and `proton-drive-sync --full` does it right away. When you
+delete a file on this computer that is on Drive, the next sync looks through
+its top-level folder and brings the file back (see below).
+
+**You can keep working while a sync runs.** A file you change, and a file or
+folder you make, while a folder is being downloaded is not taken for a
+download: it goes to Drive in the same sync. The app knows which files were
+there before each download began, and asks Drive about the ones that appeared
+during it. One case is left alone on purpose: a file that this very download
+fetched, and that you change before the download of its folder is over, is
+sent only if Drive's version of it is more than an hour older than the
+download. Otherwise a version that is newer on Drive could be replaced by
+mistake; save the file again later and it goes up.
+
 What Proton's CLI cannot do yet, so this app can't either:
 
 - **Deleting or renaming** a file on one side is not repeated on the other
@@ -218,19 +244,23 @@ What Proton's CLI cannot do yet, so this app can't either:
 **Before the first complete sync**, the folder on this computer may already
 hold copies of what is on Drive (a folder you filled before, or an earlier
 setup). Before downloading anything, every folder is then compared with its
-copy on Drive, one folder at a time (name, size and, when Drive knows it, the
-SHA-1 checksum). Each folder that matches turns green right away, so your
+copy on Drive, several folders at a time (name, size and, when Drive knows
+it, the SHA-1 checksum). Each folder that matches turns green right away, so your
 photos show as synced while the rest is still downloading. Afterwards only
 what is missing or different is uploaded. Files uploaded to Drive long ago
 have no checksum on Drive; those count as the same when the name and size
 match. Without this check, Proton's CLI would upload all of those again as
 new versions.
 
-If a sync stops in the middle of a download (a crash, a power cut), files
-that may be incomplete are compared with Drive before anything is uploaded;
-any that differ are set aside in `~/.local/state/proton-drive-sync/quarantine`
-for 14 days and downloaded again, so a broken file never replaces the good
-one on Drive.
+If a sync stops in the middle of a download (a crash, a power cut), the files
+that download wrote may be incomplete. They are compared with Drive before
+anything is uploaded; any that differ are set aside in
+`~/.local/state/proton-drive-sync/quarantine` for 14 days and downloaded
+again, so a broken file never replaces the good one on Drive. Files that were
+there before the download began are yours and are never set aside.
+
+A picture that Proton's CLI cannot make a preview of (a damaged or unusual
+image file) is uploaded without a preview instead of failing the sync.
 
 ## Update
 
@@ -263,6 +293,16 @@ that are done turn green while the rest is still going; files that were
 already on this computer turn green once their folder has been compared with
 Drive, which happens before the downloads. Pausing or restarting doesn't lose
 progress.
+
+**A sync takes long although nothing changed.** The first sync after an
+update looks through every folder once, to learn Drive's numbers. After that,
+a sync with nothing new takes seconds, and one with changes only looks
+through the top-level folders that changed. A top-level folder with very many
+subfolders takes a while each time something in it changes on Drive; folders
+of generated files (`node_modules`, build folders) can be left out under
+**My computer → names to skip**. How many Drive folders are looked at at the
+same time is `parallel_checks` in `~/.config/proton-drive-sync/config.json`
+(1 to 32, 8 if not set).
 
 **It uploads files that are already on Drive.** Only files that are missing
 on Drive or differ from it are uploaded; the Activity page shows "Comparing

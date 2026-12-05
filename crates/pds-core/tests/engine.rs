@@ -677,11 +677,13 @@ fn an_unfinished_round_goes_on_where_it_stopped() {
     assert!(w.state().join("synced-until").exists() && w.state().join("last-success").exists());
     assert!(round().is_none(), "a finished round is forgotten");
 
-    // 4: a new round checks everything again, and nothing is sent twice
+    // 4: a new round: what did not change on Drive is not walked through
+    // again, and nothing is sent twice
     World::tick();
     let uploads = w.calls().matches("filesystem upload").count();
     assert!(w.run_one().ok, "{}", w.log_text());
-    assert_eq!(count_calls(&w, "filesystem download", "Good"), 2);
+    assert_eq!(count_calls(&w, "filesystem download", "Good"), 1, "{}", w.calls());
+    assert_eq!(count_calls(&w, "filesystem download", "Bad"), 2, "{}", w.calls());
     assert_eq!(w.calls().matches("filesystem upload").count(), uploads);
     assert!(round().is_none());
 }
@@ -791,4 +793,525 @@ fn a_folder_filled_before_the_first_sync_is_compared_with_drive() {
     let uploads = w.calls().matches("filesystem upload").count();
     assert!(w.run_one().ok, "{}", w.log_text());
     assert_eq!(w.calls().matches("filesystem upload").count(), uploads);
+}
+
+/// How many CLI calls were made so far.
+fn mark(w: &World) -> usize {
+    w.calls().lines().count()
+}
+
+/// The CLI calls made after `mark`.
+fn calls_since(w: &World, mark: usize) -> String {
+    w.calls().lines().skip(mark).collect::<Vec<_>>().join("\n")
+}
+
+fn walked(calls: &str, item: &str) -> bool {
+    calls.lines().any(|l| l.starts_with("filesystem download") && l.contains(&format!(" /my-files/{item} ")))
+}
+
+/// Waits (up to 20 s) until a CLI call containing `what` was made after `mark`.
+fn wait_for_call(w: &World, mark: usize, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !calls_since(w, mark).contains(what) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn drive_folders_that_did_not_change_are_not_walked_through_again() {
+    let mut w = World::new("seen");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/deep/b.txt"), "beta");
+    World::put(w.remote("Photos/p.jpg"), "jpeg");
+    World::put(w.remote("top.txt"), "top");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert!(walked(&w.calls(), "Docs") && walked(&w.calls(), "Photos") && walked(&w.calls(), "top.txt"), "{}", w.calls());
+
+    // 1: nothing changed anywhere: one question to Drive, and no walk
+    World::tick();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(calls_since(&w, at), "filesystem size /my-files -j", "{}", w.log_text());
+    assert!(w.log_text().contains("nothing new on Drive since the last sync"), "{}", w.log_text());
+
+    // 2: something new on Drive in one folder: only that one is walked through
+    World::put(w.remote("Docs/deep/new.txt"), "new on Drive");
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert_eq!(World::read(w.local("Docs/deep/new.txt")), "new on Drive");
+    assert!(walked(&calls, "Docs") && !walked(&calls, "Photos") && !walked(&calls, "top.txt"), "{calls}");
+    assert!(w.log_text().contains("2 of 3 item(s) on Drive hold nothing new and are skipped"), "{}", w.log_text());
+
+    // 3: a local file that is on Drive is deleted: Drive brings it back, as before
+    World::tick();
+    fs::remove_file(w.local("Photos/p.jpg")).unwrap();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert_eq!(World::read(w.local("Photos/p.jpg")), "jpeg");
+    assert!(walked(&calls, "Photos") && !walked(&calls, "Docs"), "{calls}");
+    // ... also what the last walk fetched, and a file at the top
+    fs::remove_file(w.local("Docs/deep/new.txt")).unwrap();
+    fs::remove_file(w.local("top.txt")).unwrap();
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/deep/new.txt")), "new on Drive");
+    assert_eq!(World::read(w.local("top.txt")), "top");
+
+    // 4: a rename on Drive changes no totals; the walk that is due after a day finds it
+    fs::rename(w.remote("Docs/a.txt"), w.remote("Docs/renamed.txt")).unwrap();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(calls_since(&w, at), "filesystem size /my-files -j");
+    assert!(!w.local("Docs/renamed.txt").exists());
+    let file = w.state().join("drive-seen.json");
+    let mut seen: serde_json::Value = serde_json::from_str(&World::read(file.clone())).unwrap();
+    for (_, item) in seen["items"].as_object_mut().unwrap() {
+        item["walked"] = (item["walked"].as_i64().unwrap() - engine::FULL_WALK_SECS - 60).into();
+    }
+    fs::write(&file, seen.to_string()).unwrap();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(walked(&calls, "Docs") && walked(&calls, "Photos"), "{calls}");
+    assert_eq!(World::read(w.local("Docs/renamed.txt")), "alpha");
+
+    // 5: with other exclude patterns, what was learned is void
+    assert!(w.run_one().ok);
+    w.config.pairs[0].exclude = vec!["*.bak".to_string()];
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(walked(&calls, "Docs") && walked(&calls, "Photos"), "{calls}");
+}
+
+#[test]
+fn after_an_upload_the_folder_is_not_walked_through_again() {
+    let w = World::new("sent");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Other/o.txt"), "o");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    // a new file in a new folder and a changed file go up
+    World::put(w.local("Docs/new/n.txt"), "new");
+    World::put(w.local("Docs/a.txt"), "alpha, edited");
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.uploaded == 2, "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/new/n.txt")), "new");
+    assert!(!calls_since(&w, at).contains("filesystem download"), "{}", calls_since(&w, at));
+
+    // before sending, Drive was asked whether the new folder is there (only
+    // that: the changed file is known to be, and what is in a new folder is new)
+    let calls = calls_since(&w, at);
+    let lists: Vec<&str> = calls.lines().filter(|l| l.starts_with("filesystem list")).collect();
+    assert_eq!(lists, ["filesystem list /my-files/Docs -j"], "{calls}");
+    assert!(!w.log_text().contains("looks through it on Drive"), "{}", w.log_text());
+
+    // Drive's totals changed by exactly what went up: the next run asks
+    // folder by folder and walks through none of them
+    World::tick();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(calls.contains("filesystem size /my-files/Docs -j") && !calls.contains("filesystem download"), "{calls}");
+    // ... and the one after that asks once
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(calls_since(&w, at), "filesystem size /my-files -j");
+}
+
+#[test]
+fn what_someone_else_adds_during_an_upload_is_not_missed() {
+    let w = World::new("race");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    // while this run uploads a new file, another device adds one to the same folder
+    World::put(w.local("Docs/mine.txt"), "mine");
+    w.ctl("slow", "2");
+    let at = mark(&w);
+    std::thread::scope(|s| {
+        let w = &w;
+        s.spawn(move || {
+            wait_for_call(w, at, "filesystem upload");
+            World::put(w.remote("Docs/theirs.txt"), "theirs");
+        });
+        assert!(w.run_one().ok, "{}", w.log_text());
+    });
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    assert_eq!(World::read(w.remote("Docs/mine.txt")), "mine");
+    assert!(!w.local("Docs/theirs.txt").exists());
+
+    // Drive counts more new items than this run sent: the folder is walked through next time
+    World::tick();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert!(walked(&calls_since(&w, at), "Docs"), "{}", calls_since(&w, at));
+    assert_eq!(World::read(w.local("Docs/theirs.txt")), "theirs");
+}
+
+#[test]
+fn a_picture_without_a_preview_does_not_fail_the_upload() {
+    let w = World::new("preview");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    World::put(w.local("Docs/scan.tiff"), "tiff data");
+    World::put(w.local("Docs/photo.jpg"), "jpeg data");
+    w.ctl("no-preview", "scan.tiff\n");
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/scan.tiff")), "tiff data");
+    assert_eq!(World::read(w.remote("Docs/photo.jpg")), "jpeg data");
+    assert!(w.log_text().contains("no preview picture could be made"), "{}", w.log_text());
+    let calls = calls_since(&w, at);
+    let uploads: Vec<&str> = calls.lines().filter(|l| l.starts_with("filesystem upload")).collect();
+    assert_eq!(uploads.len(), 2, "{calls}");
+    assert!(!uploads[0].contains(" -t ") && uploads[1].contains(" merge -t "), "{calls}");
+    assert_eq!(w.status(), "synced");
+}
+
+#[test]
+fn a_file_edited_during_a_broken_download_stays_where_it_is() {
+    let w = World::new("edited");
+    World::put(w.remote("Docs/report.txt"), "as on Drive");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    // Drive has a new file; fetching it breaks off half-way, and meanwhile
+    // the person edits a file that is on Drive
+    World::put(w.remote("Docs/big.bin"), "0123456789");
+    w.ctl("fail-download", "Docs\n");
+    w.ctl("slow", "2");
+    let at = mark(&w);
+    std::thread::scope(|s| {
+        let w = &w;
+        s.spawn(move || {
+            wait_for_call(w, at, "filesystem download");
+            World::put(w.local("Docs/report.txt"), "edited meanwhile");
+        });
+        assert!(!w.run_one().ok);
+    });
+    assert_eq!(World::read(w.local("Docs/report.txt")), "edited meanwhile", "an edit is not a broken download: {}", w.log_text());
+    assert!(!w.local("Docs/big.bin").exists(), "the half-written file is set aside: {}", w.log_text());
+    assert!(!w.state().join("download-before").exists());
+
+    // the next run fetches the file and sends the edit
+    w.ctl("fail-download", "");
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/big.bin")), "0123456789");
+    assert_eq!(World::read(w.remote("Docs/report.txt")), "edited meanwhile");
+}
+
+#[test]
+fn an_old_marker_does_not_take_later_edits_for_broken_downloads() {
+    let w = World::new("oldmarker");
+    World::put(w.remote("Docs/report.txt"), "as on Drive");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    // a download was stopped an hour ago (by a version that kept no list of
+    // what was there before it), and the file was edited since
+    let marker = w.state().join("download-in-progress");
+    fs::write(&marker, "").unwrap();
+    pds_core::util::touch_at(&marker, pds_core::util::now_secs() - 3600).unwrap();
+    World::put(w.local("Docs/report.txt"), "edited since");
+
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/report.txt")), "edited since", "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/report.txt")), "edited since");
+    assert!(!w.log_text().contains("setting aside"), "{}", w.log_text());
+    assert!(!marker.exists());
+}
+
+/// A folder tree that is on Drive already, except for three files.
+fn fill_tree(w: &World) {
+    for a in 0..6 {
+        for b in 0..5 {
+            let rel = format!("Tree/a{a}/b{b}/f.txt");
+            World::put(w.remote(&rel), &rel);
+            World::put(w.local(&rel), &rel);
+        }
+    }
+    World::put(w.local("Tree/a0/b0/only-here.txt"), "x");
+    World::put(w.remote("Tree/a1/b1/changed.txt"), "as on Drive");
+    World::put(w.local("Tree/a1/b1/changed.txt"), "other here");
+    World::put(w.local("Tree/gone/deep/er/x.txt"), "x");
+    World::tick();
+}
+
+fn check_tree(w: &World) {
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    // the synced folder, Tree, six folders and thirty below them; not `gone`
+    assert!(w.log_text().contains("compared 38 local folder(s) with Drive: 30 file(s) already there, 2 not yet or different"), "{}", w.log_text());
+    assert_eq!(uploaded_files(w), ["Tree/a0/b0/only-here.txt", "Tree/a1/b1/changed.txt", "Tree/gone/deep/er/x.txt"]);
+    assert_eq!(World::read(w.remote("Tree/a1/b1/changed.txt")), "other here");
+    assert!(!w.calls().contains("/my-files/Tree/gone"), "nothing below a folder that is not on Drive is listed: {}", w.calls());
+    assert_eq!(w.status(), "synced");
+}
+
+#[test]
+fn many_folders_are_compared_several_at_a_time() {
+    let w = World::new("many");
+    fill_tree(&w);
+    check_tree(&w);
+    // every folder below the top is reached by its id, once
+    let by_id = w.calls().lines().filter(|l| l.starts_with("filesystem list /my-files/uid~")).count();
+    assert_eq!(by_id, 37, "{}", w.calls());
+}
+
+#[test]
+fn folders_are_compared_by_path_where_ids_do_not_work() {
+    let mut w = World::new("nouid");
+    w.config.parallel_checks = 1;
+    w.ctl("no-uid-paths", "");
+    fill_tree(&w);
+    check_tree(&w);
+    assert!(w.calls().contains("filesystem list /my-files/Tree/a5/b4 -j"), "{}", w.calls());
+    // one folder is finished, with everything below it, before the next one is begun
+    let calls = w.calls();
+    let at = |rel: &str| calls.find(&format!("filesystem list /my-files/{rel} -j")).unwrap_or_else(|| panic!("{rel} was not listed: {calls}"));
+    assert!(at("Tree") < at("Tree/a0") && at("Tree/a0") < at("Tree/a0/b0") && at("Tree/a0/b4") < at("Tree/a1"), "{calls}");
+    assert!(at("Tree/a1/b4") < at("Tree/a2") && at("Tree/a4/b4") < at("Tree/a5"), "{calls}");
+}
+
+#[test]
+fn a_folder_looked_through_and_sent_to_in_one_run_stays_in_step() {
+    let w = World::new("both");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/sub/b.txt"), "beta");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    // Drive has something new and so has the local folder, in the same run
+    World::put(w.remote("Docs/sub/theirs.txt"), "theirs");
+    World::put(w.local("Docs/sub/mine.txt"), "mine");
+    World::put(w.local("Docs/a.txt"), "alpha, edited");
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(walked(&calls, "Docs"), "{calls}");
+    assert_eq!(World::read(w.local("Docs/sub/theirs.txt")), "theirs");
+    assert_eq!(World::read(w.remote("Docs/sub/mine.txt")), "mine");
+    assert_eq!(World::read(w.remote("Docs/a.txt")), "alpha, edited");
+    // only the folder with files that may be new was listed: once for what
+    // the download brought, once for what the upload adds
+    assert_eq!(calls.matches("filesystem list /my-files/Docs/sub -j").count(), 2, "{calls}");
+    assert!(!calls.contains("filesystem list /my-files/Docs -j"), "{calls}");
+    assert!(!w.log_text().contains("looks through it on Drive"), "{}", w.log_text());
+
+    World::tick();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert!(!calls_since(&w, at).contains("filesystem download"), "{}", calls_since(&w, at));
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(calls_since(&w, at), "filesystem size /my-files -j");
+}
+
+#[test]
+fn a_sent_file_that_is_on_drive_already_is_not_counted_as_new() {
+    let w = World::new("fresh");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/sub/b.txt"), "beta");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    // nothing is known about what is on Drive (as after `sync --full`), a
+    // file that is there was edited, and one is new
+    fs::remove_file(w.state().join("drive-seen.json")).unwrap();
+    World::put(w.local("Docs/a.txt"), "alpha, edited");
+    World::put(w.local("Docs/sub/new.txt"), "new");
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.uploaded == 2, "{}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(walked(&calls, "Docs"), "{calls}");
+    // Drive was asked about each of them, level by level
+    assert_eq!(calls.matches("filesystem list /my-files/Docs -j").count(), 1, "{calls}");
+    assert_eq!(calls.matches("filesystem list /my-files/Docs/sub -j").count(), 1, "{calls}");
+    assert!(!w.log_text().contains("looks through it on Drive"), "{}", w.log_text());
+
+    // one item was added, as counted: the folder is in step
+    World::tick();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert!(!calls_since(&w, at).contains("filesystem download"), "{}", calls_since(&w, at));
+}
+
+#[test]
+fn an_upload_into_very_many_folders_is_checked_by_looking_through_drive() {
+    let w = World::new("manynew");
+    for i in 0..66 {
+        World::put(w.remote(&format!("Many/d{i}/f.txt")), "f");
+    }
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    for i in 0..66 {
+        World::put(w.local(&format!("Many/d{i}/new.txt")), "new");
+    }
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.uploaded == 66, "{}", w.log_text());
+    // too many folders to ask Drive about one by one
+    assert!(!calls_since(&w, at).contains("filesystem list /my-files/Many"), "{}", calls_since(&w, at));
+    assert!(w.log_text().contains("Many: what the upload added could not be told; the next sync looks through it on Drive"), "{}", w.log_text());
+
+    World::tick();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert!(walked(&calls_since(&w, at), "Many"), "{}", calls_since(&w, at));
+    // ... and after that it is in step again
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(calls_since(&w, at), "filesystem size /my-files -j");
+}
+
+#[test]
+fn a_download_only_folder_fetches_what_was_removed_locally() {
+    let mut w = World::new("downonly");
+    w.config.pairs[0].direction = Direction::DownloadOnly;
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.local("Docs/mine.txt"), "mine");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert!(!w.remote("Docs/mine.txt").exists());
+    World::tick();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(calls_since(&w, at), "filesystem size /my-files -j");
+
+    fs::remove_file(w.local("Docs/a.txt")).unwrap();
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/a.txt")), "alpha");
+    assert!(!w.calls().contains("filesystem upload"), "{}", w.calls());
+}
+
+#[test]
+fn what_is_edited_while_drive_is_looked_through_still_goes_up() {
+    let w = World::new("during");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/sub/b.txt"), "beta");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    // Drive has a new file, so the folder is looked through; meanwhile the
+    // person edits a file in it, saves a new one and makes a folder
+    World::put(w.remote("Docs/sub/theirs.txt"), "theirs");
+    w.ctl("slow", "2");
+    let at = mark(&w);
+    std::thread::scope(|s| {
+        let w = &w;
+        s.spawn(move || {
+            wait_for_call(w, at, "filesystem download");
+            World::put(w.local("Docs/a.txt"), "alpha, edited meanwhile");
+            World::put(w.local("Docs/sub/mine.txt"), "mine");
+            fs::create_dir_all(w.local("Docs/made-here")).unwrap();
+        });
+        assert!(w.run_one().ok, "{}", w.log_text());
+    });
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    assert_eq!(World::read(w.local("Docs/sub/theirs.txt")), "theirs");
+    // what the person did is on Drive after that same sync ...
+    assert_eq!(World::read(w.remote("Docs/a.txt")), "alpha, edited meanwhile", "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/sub/mine.txt")), "mine", "{}", w.log_text());
+    assert!(w.remote("Docs/made-here").is_dir(), "{}", w.log_text());
+    assert!(w.log_text().contains("Docs: 2 new item(s) here did not come from Drive"), "{}", w.log_text());
+    // ... and what came from Drive is not sent back
+    let sent = uploaded_files(&w);
+    assert!(!sent.iter().any(|f| f.ends_with("theirs.txt") || f.ends_with("b.txt")), "{sent:?}");
+
+    // the next sync has nothing to do: nothing is sent twice, and the folder
+    // is in step with Drive (what was sent there is accounted for)
+    World::tick();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(uploaded_files(&w), sent);
+    assert!(!walked(&calls_since(&w, at), "Docs"), "{}", calls_since(&w, at));
+}
+
+#[test]
+fn what_was_fetched_and_then_changed_here_goes_up_unless_drive_changed_too() {
+    let w = World::new("fetched");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    // two new files on Drive: one was put there hours ago, one just now
+    World::put(w.remote("Docs/old.txt"), "old");
+    World::put(w.remote("Docs/fresh.txt"), "fresh");
+    let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
+    fs::File::options().append(true).open(w.remote("Docs/old.txt")).unwrap().set_modified(hours_ago).unwrap();
+    // the download fetches both and goes on for a while; meanwhile the person changes both
+    w.ctl("linger", "3");
+    std::thread::scope(|s| {
+        let w = &w;
+        s.spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !(w.local("Docs/old.txt").exists() && w.local("Docs/fresh.txt").exists()) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            World::put(w.local("Docs/old.txt"), "old, and more that was written here");
+            World::put(w.local("Docs/fresh.txt"), "fresh, and more that was written here");
+        });
+        assert!(w.run_one().ok, "{}", w.log_text());
+    });
+    fs::remove_file(w.root.join("ctl/linger")).unwrap();
+    // Drive's version is older than the download: what was written here goes up
+    assert_eq!(World::read(w.remote("Docs/old.txt")), "old, and more that was written here", "{}", w.log_text());
+    // Drive's version may be newer than the one that was fetched: it is not replaced
+    assert_eq!(World::read(w.remote("Docs/fresh.txt")), "fresh", "{}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/fresh.txt")), "fresh, and more that was written here");
+    assert_eq!(uploaded_files(&w), vec!["Docs/old.txt"]);
+}
+
+#[test]
+fn nothing_is_uploaded_before_drive_was_asked_what_is_new() {
+    let w = World::new("unsorted");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/sub/b.txt"), "beta");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    // the folder is looked through while the person works in it, and then
+    // Drive cannot say what is in one of its folders
+    World::put(w.remote("Docs/sub/theirs.txt"), "theirs");
+    w.ctl("slow", "2");
+    w.ctl("fail-list", "sub\n");
+    let at = mark(&w);
+    std::thread::scope(|s| {
+        let w = &w;
+        s.spawn(move || {
+            wait_for_call(w, at, "filesystem download");
+            World::put(w.local("Docs/sub/mine.txt"), "mine");
+            World::put(w.local("Docs/a.txt"), "alpha, edited");
+        });
+        let outcome = w.run_one();
+        assert!(!outcome.ok && !outcome.stopped, "{outcome:?}");
+        assert!(outcome.errors.iter().any(|e| e.contains("could not be asked")), "{:?}", outcome.errors);
+    });
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    assert!(!calls_since(&w, at).contains("filesystem upload"), "{}", calls_since(&w, at));
+    assert_eq!(World::read(w.local("Docs/sub/theirs.txt")), "theirs");
+    assert!(w.log_text().contains("could not ask Drive what is in Docs/sub"), "{}", w.log_text());
+
+    // Drive answers again: the folder is not fetched a second time, what the
+    // person did goes up, and what came from Drive does not
+    w.ctl("fail-list", "");
+    World::tick();
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert!(!walked(&calls_since(&w, at), "Docs"), "{}", calls_since(&w, at));
+    assert_eq!(World::read(w.remote("Docs/sub/mine.txt")), "mine", "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/a.txt")), "alpha, edited", "{}", w.log_text());
+    assert_eq!(uploaded_files(&w), vec!["Docs/a.txt", "Docs/sub/mine.txt"]);
 }

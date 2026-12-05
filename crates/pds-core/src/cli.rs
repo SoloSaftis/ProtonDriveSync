@@ -100,6 +100,13 @@ pub fn is_auth_failure(text: &str) -> bool {
     lower.contains("need to login") || lower.contains("not logged in")
 }
 
+/// An upload failed only because no preview picture could be made of a file
+/// (the CLI then names its `--skip-thumbnails` option).
+pub fn is_thumbnail_failure(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("skip-thumbnails") || lower.contains("failed to generate thumbnail")
+}
+
 /// The CLI says the remote item does not exist.
 pub fn is_not_found(text: &str) -> bool {
     GONE_RE.is_match(text)
@@ -262,6 +269,29 @@ pub fn node_type(node: &Value) -> &str {
     node.get("type").and_then(Value::as_str).unwrap_or("")
 }
 
+/// The node's id on Drive.
+pub fn node_uid(node: &Value) -> Option<&str> {
+    node.get("uid").and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// The path that reaches a node of "My files" by its id, however deep it
+/// lies. The CLI looks an id up directly, where a path of names costs it one
+/// request for each folder on the way.
+pub fn uid_path(uid: &str) -> String {
+    join_path(crate::config::REMOTE_ROOT, uid)
+}
+
+/// Drive's running totals for a folder (`filesystem size`): the bytes
+/// everything below it takes and how many files and folders that is, the
+/// trashed ones and older versions included. They cannot be compared with a
+/// local folder, but as long as they stay the same, nothing was added to the
+/// folder on Drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Totals {
+    pub size: u64,
+    pub items: u64,
+}
+
 /// Size in bytes of a file node.
 pub fn node_size(node: &Value) -> Option<u64> {
     if !matches!(node_type(node), "file" | "photo") {
@@ -287,7 +317,13 @@ pub fn node_claimed(node: &Value) -> (Option<u64>, Option<String>) {
     (size, sha1)
 }
 
-/// The account's e-mail address, as found on any of its nodes.
+/// When the file's current version was put on Drive (Unix seconds, by
+/// Drive's clock).
+pub fn revision_time(node: &Value) -> Option<i64> {
+    let text = node.get("activeRevision")?.get("creationTime")?.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(text).ok().map(|time| time.timestamp())
+}
+
 /// The sign-in address in a line printed by `auth login`, if there is one.
 pub fn login_url(line: &str) -> Option<&str> {
     let start = line.find("https://")?;
@@ -296,6 +332,7 @@ pub fn login_url(line: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
+/// The account's e-mail address, as found on any of its nodes.
 pub fn account_email(nodes: &[Value]) -> Option<String> {
     nodes.iter().find_map(|node| {
         node.get("ownedBy")
@@ -469,6 +506,9 @@ pub struct TransferReport {
     pub exit_code: i32,
     /// Output lines that report a failure (at most 20 are kept).
     pub failures: Vec<String>,
+    /// The items the summary lists as failed, each with the CLI's reason
+    /// (`name: reason`; at most 20 are kept).
+    pub details: Vec<String>,
     /// The last lines of output, for error messages.
     pub tail: Vec<String>,
 }
@@ -488,7 +528,7 @@ impl TransferReport {
             return Some(CliError::NotLoggedIn);
         }
         let text = if !self.failures.is_empty() {
-            self.failures.join("\n")
+            self.failures.iter().chain(&self.details).cloned().collect::<Vec<_>>().join("\n")
         } else if !tail.is_empty() {
             tail
         } else {
@@ -508,6 +548,8 @@ struct LineSink<'a, 'b> {
     report: TransferReport,
     log: Option<&'a mut dyn Write>,
     on_progress: &'b mut dyn FnMut(&TransferProgress),
+    /// The lines that follow list the items that failed.
+    in_failures: bool,
 }
 
 impl LineSink<'_, '_> {
@@ -542,8 +584,15 @@ impl LineSink<'_, '_> {
         if let Some(log) = self.log.as_mut() {
             let _ = writeln!(log, "{line}");
         }
-        if is_failure_line(line) && self.report.failures.len() < MAX_FAILURES {
-            self.report.failures.push(line.trim().to_string());
+        if let Some(item) = line.trim_start().strip_prefix("- ") {
+            if self.in_failures && self.report.details.len() < MAX_FAILURES {
+                self.report.details.push(item.trim().to_string());
+            }
+        } else {
+            self.in_failures = is_failure_line(line);
+            if self.in_failures && self.report.failures.len() < MAX_FAILURES {
+                self.report.failures.push(line.trim().to_string());
+            }
         }
         if self.report.tail.len() == TAIL_LINES {
             self.report.tail.remove(0);
@@ -703,6 +752,16 @@ impl Cli {
         value.get("size").and_then(Value::as_u64).ok_or_else(|| CliError::BadOutput(crate::util::truncate(&value.to_string(), 200)))
     }
 
+    /// Drive's running totals for a folder (see [`Totals`]): one request,
+    /// whatever the folder holds.
+    pub fn totals(&self, path: &str) -> CliResult<Totals> {
+        let value = self.run_json(&["filesystem", "size", path])?;
+        match (value.get("size").and_then(Value::as_u64), value.get("numberOfDescendants").and_then(Value::as_u64)) {
+            (Some(size), Some(items)) => Ok(Totals { size, items }),
+            _ => Err(CliError::BadOutput(crate::util::truncate(&value.to_string(), 200))),
+        }
+    }
+
     pub fn album_list(&self) -> CliResult<Vec<Value>> {
         self.json_list(&["album", "list"])
     }
@@ -832,7 +891,7 @@ impl Cli {
         }
 
         let mut master = File::from(master);
-        let mut sink = LineSink { pending: Vec::new(), report: TransferReport::default(), log, on_progress };
+        let mut sink = LineSink { pending: Vec::new(), report: TransferReport::default(), log, on_progress, in_failures: false };
         let mut buf = [0u8; 8192];
         let mut exited_at: Option<Instant> = None;
         let mut cancelled_at: Option<Instant> = None;
@@ -916,6 +975,48 @@ mod tests {
     }
 
     #[test]
+    fn the_failed_items_and_their_reasons_are_kept() {
+        let mut on_progress = |_: &TransferProgress| {};
+        let mut sink = LineSink {
+            pending: Vec::new(),
+            report: TransferReport::default(),
+            log: None,
+            on_progress: &mut on_progress,
+            in_failures: false,
+        };
+        sink.feed(
+            concat!(
+                "Transfer summary:\n  Uploaded: 3 items (2.00 MiB)\n  Skipped: 1 items\n  - same.txt\n",
+                "  Failed: 1 items\n  - scan.tiff: ValidationError: Failed to generate thumbnails (use --skip-thumbnails to upload without thumbnails)\n",
+                "1 item(s) failed to upload\n"
+            )
+            .as_bytes(),
+        );
+        sink.flush();
+        let report = sink.report;
+        assert_eq!(report.failures, vec!["Failed: 1 items"]);
+        assert_eq!(report.details.len(), 1, "{:?}", report.details);
+        let Some(CliError::Failed(text)) = TransferReport { exit_code: 1, ..report }.error() else { panic!("an error is expected") };
+        assert!(text.contains("scan.tiff") && is_thumbnail_failure(&text), "{text}");
+        assert!(!is_thumbnail_failure("Failed to upload b.bin: quota exceeded"));
+    }
+
+    #[test]
+    fn totals_and_ids() {
+        assert_eq!(uid_path("abc~def=="), "/my-files/abc~def==");
+        assert_eq!(node_uid(&json!({"uid": "u1"})), Some("u1"));
+        assert_eq!(node_uid(&json!({"uid": ""})), None);
+    }
+
+    #[test]
+    fn the_time_of_a_files_current_version() {
+        let file = json!({"type": "file", "activeRevision": {"claimedSize": 3, "creationTime": "2026-01-02T03:04:05.000Z"}});
+        assert_eq!(revision_time(&file), Some(1_767_323_045));
+        assert_eq!(revision_time(&json!({"type": "file", "activeRevision": {"creationTime": "soon"}})), None);
+        assert_eq!(revision_time(&json!({"type": "folder", "creationTime": "2026-01-02T03:04:05.000Z"})), None);
+    }
+
+    #[test]
     fn line_sink_splits_on_cr_and_lf() {
         let mut events = Vec::new();
         let mut log = Vec::new();
@@ -925,6 +1026,7 @@ mod tests {
             report: TransferReport::default(),
             log: Some(&mut log),
             on_progress: &mut on_progress,
+            in_failures: false,
         };
         sink.feed("\rℹ Uploaded 0 | Queued 1\r⠋ 10.00% sam".as_bytes());
         sink.feed("ple.bin (1.00 MiB)\r⠙ 20.50% sample.bin (1.00 MiB)\n".as_bytes());
@@ -934,6 +1036,7 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert_eq!(events[1].percent, Some(10.0));
         assert_eq!(report.failures, vec!["Failed to upload b.bin: boom", "Error: 1 item failed"]);
+        assert!(report.details.is_empty(), "the list after `Failed: 0` names no failures: {:?}", report.details);
         assert_eq!(report.tail.last().unwrap(), "partial");
         let log = String::from_utf8(log).unwrap();
         assert!(log.contains("Uploaded 0 | Queued 1") && log.contains("  - a.bin"), "{log}");

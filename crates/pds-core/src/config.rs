@@ -17,6 +17,9 @@ pub const REMOTE_ROOT: &str = "/my-files";
 pub const INTERVAL_MINUTES_DEFAULT: u32 = 60;
 pub const INTERVAL_MINUTES_MIN: u32 = 5;
 pub const INTERVAL_MINUTES_MAX: u32 = 24 * 60;
+/// How many Drive folders are looked at at the same time.
+pub const PARALLEL_CHECKS_DEFAULT: u32 = 8;
+pub const PARALLEL_CHECKS_MAX: u32 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -93,6 +96,9 @@ pub struct Config {
     /// Storage of the person's Proton plan in GB (1024³ bytes); 0 = not set.
     /// The CLI cannot tell it; the window's storage meter uses it.
     pub storage_plan_gb: u64,
+    /// How many Drive folders are compared at the same time (each one is a
+    /// `proton-drive` process): 1 to 32.
+    pub parallel_checks: u32,
 }
 
 impl Default for Config {
@@ -105,6 +111,7 @@ impl Default for Config {
             download_folder: "~/Downloads".to_string(),
             pairs: Vec::new(),
             storage_plan_gb: 0,
+            parallel_checks: PARALLEL_CHECKS_DEFAULT,
         }
     }
 }
@@ -164,6 +171,10 @@ impl Config {
             n => n.clamp(INTERVAL_MINUTES_MIN, INTERVAL_MINUTES_MAX),
         };
         self.cli_path = self.cli_path.trim().to_string();
+        self.parallel_checks = match self.parallel_checks {
+            0 => PARALLEL_CHECKS_DEFAULT,
+            n => n.min(PARALLEL_CHECKS_MAX),
+        };
         if self.download_folder.trim().is_empty() {
             self.download_folder = "~/Downloads".to_string();
         }

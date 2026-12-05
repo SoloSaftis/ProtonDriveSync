@@ -15,8 +15,11 @@ const USAGE: &str = "\
 Usage: proton-drive-sync [COMMAND]
 
 Commands:
-  sync [--pair ID] [--force]   Sync every enabled folder now (the default command).
-                               --pair syncs one folder; --force runs even when paused.
+  sync [--pair ID] [--force] [--full]
+                               Sync every enabled folder now (the default command).
+                               --pair syncs one folder; --force runs even when paused;
+                               --full looks through every Drive folder, also those
+                               that seem to hold nothing new.
   status [--json]              Show the state of each synced folder.
   pause                        Pause syncing: end the run in progress, skip automatic
                                runs and show the folders as paused (what Pause sync
@@ -64,10 +67,12 @@ fn log(msg: &str) {
 fn cmd_sync(args: &[String]) -> Result<ExitCode, String> {
     let mut only: Option<String> = None;
     let mut force = false;
+    let mut full = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--force" => force = true,
+            "--full" => full = true,
             "--pair" => only = Some(iter.next().ok_or("--pair needs the id of a synced folder")?.clone()),
             other => return Err(format!("unknown option for sync: {other}")),
         }
@@ -77,6 +82,12 @@ fn cmd_sync(args: &[String]) -> Result<ExitCode, String> {
         if !config.pairs.iter().any(|p| &p.id == id) {
             let known: Vec<&str> = config.pairs.iter().map(|p| p.id.as_str()).collect();
             return Err(format!("no synced folder with id “{id}” (known: {})", known.join(", ")));
+        }
+    }
+    // (not under a run in progress: it is using what it knows, and this one will not run)
+    if full && !engine::is_running(&paths::state_dir()) {
+        for pair in config.enabled_pairs().filter(|pair| only.as_ref().is_none_or(|id| &pair.id == id)) {
+            engine::forget_seen(&paths::state_dir(), &pair.id);
         }
     }
     let cancel = Cancel::new();
@@ -301,7 +312,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (command, rest) = match args.split_first() {
         // sync's options without a command belong to `sync`
-        Some((first, _)) if first == "--force" || first == "--pair" => ("sync", &args[..]),
+        Some((first, _)) if first == "--force" || first == "--pair" || first == "--full" => ("sync", &args[..]),
         Some((first, rest)) => (first.as_str(), rest),
         None => ("sync", &args[..]),
     };
