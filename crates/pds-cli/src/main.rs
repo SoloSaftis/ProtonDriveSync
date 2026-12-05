@@ -26,6 +26,8 @@ Commands:
   timer on | off | status      Install and enable, or remove, the systemd user timer
                                that runs the sync in the background.
   autostart on | off | status  Show the tray icon (the window, hidden) at login.
+  handover                     Used by the setup after an update: a sync still running
+                               the older version is stopped and this one carries on.
   mark-result                  Used by the systemd service after a run has stopped.
   help | version
 ";
@@ -205,6 +207,30 @@ fn cmd_stop() -> Result<ExitCode, String> {
     }
 }
 
+/// Seconds a run of an older version gets to stop after an update.
+const HANDOVER_PATIENCE: Duration = Duration::from_secs(60);
+
+/// Run by the setup after an update: a sync still running the replaced
+/// program (an older version, with older rules) is stopped and this version
+/// carries on with it at once.
+fn cmd_handover() -> Result<ExitCode, String> {
+    let exe: PathBuf = std::env::current_exe().map_err(|e| e.to_string())?;
+    let stopped = engine::stop_outdated_runs(&paths::state_dir(), &exe, HANDOVER_PATIENCE);
+    if stopped == 0 {
+        println!("No sync of an older version is running.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if Config::load().paused {
+        println!("Stopped the sync of the older version; syncing is paused.");
+    } else if systemd::units_installed() && systemd::available() {
+        systemd::start_service()?;
+        println!("Stopped the sync of the older version; this version carries on with it now.");
+    } else {
+        println!("Stopped the sync of the older version; this version carries on with it at the next sync.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_start() -> Result<ExitCode, String> {
     let mut config = Config::load();
     config.paused = false;
@@ -272,6 +298,7 @@ fn main() -> ExitCode {
         "status" => cmd_status(rest),
         "stop" | "pause" => cmd_stop(),
         "start" | "resume" => cmd_start(),
+        "handover" => cmd_handover(),
         "timer" => cmd_timer(rest),
         "autostart" => cmd_autostart(rest),
         "version" | "--version" | "-V" => {

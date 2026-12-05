@@ -248,12 +248,42 @@ pub fn stop_runs(config: &Config, state_dir: &Path, integrate: bool, patience: D
     if systemd && crate::systemd::service_running() {
         let _ = crate::systemd::stop_service();
     }
-    for pid in sync_runs(state_dir) {
+    stop_pids(state_dir, &sync_runs(state_dir), patience);
+    mark_paused(config, state_dir, integrate)
+}
+
+/// Whether process `pid` runs exactly the program file `program`. Its own
+/// program stays readable through `/proc` even after an update replaced the
+/// file. `None` if either cannot be read.
+fn same_program(pid: i32, program: &Path) -> Option<bool> {
+    let running = fs::read(format!("/proc/{pid}/exe")).ok()?;
+    let installed = fs::read(program).ok()?;
+    Some(running == installed)
+}
+
+/// After an update: stops the runs that still use another build of this
+/// program (the one the update replaced), so the new version takes over at
+/// once instead of the old one going on for hours with its older rules. A
+/// run of this same build is left alone. Each run is asked to stop, as Stop
+/// in the window does (an interrupted transfer is picked up by the next
+/// run); one still going after `patience` is killed with the Proton CLI it
+/// started. Returns how many runs were stopped; the caller starts the new one.
+pub fn stop_outdated_runs(state_dir: &Path, program: &Path, patience: Duration) -> usize {
+    let outdated: Vec<i32> = sync_runs(state_dir).into_iter().filter(|&pid| same_program(pid, program) == Some(false)).collect();
+    stop_pids(state_dir, &outdated, patience);
+    outdated.len()
+}
+
+fn stop_pids(state_dir: &Path, pids: &[i32], patience: Duration) {
+    if pids.is_empty() {
+        return;
+    }
+    for &pid in pids {
         // SAFETY: signalling a process; a stale pid at worst yields ESRCH.
         unsafe { libc::kill(pid, libc::SIGTERM) };
     }
     if !wait_until_stopped(state_dir, patience) {
-        for pid in sync_runs(state_dir) {
+        for pid in sync_runs(state_dir).into_iter().filter(|pid| pids.contains(pid)) {
             for child in children_of(pid) {
                 // the Proton CLI runs in its own session: stop its whole group
                 // SAFETY: as above.
@@ -268,7 +298,6 @@ pub fn stop_runs(config: &Config, state_dir: &Path, integrate: bool, patience: D
         }
         wait_until_stopped(state_dir, Duration::from_secs(5));
     }
-    mark_paused(config, state_dir, integrate)
 }
 
 /// Marks every enabled folder `paused` (syncing is stopped). Needs the run
@@ -1427,6 +1456,30 @@ pub fn default_pair_state_dir(pair_id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_of_a_replaced_program_is_told_apart() {
+        let dir = util::test_dir("same-program");
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"].into_iter().map(Path::new).find(|p| p.is_file()).expect("sleep");
+        let program = dir.join("proton-drive-sync");
+        fs::copy(sleep, &program).unwrap();
+        let mut child = Command::new(&program).arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        assert_eq!(same_program(pid, &program), Some(true));
+        assert_eq!(same_program(pid, &std::env::current_exe().unwrap()), Some(false));
+        // an update renames a new build into place; the run keeps the old one
+        let new = dir.join("new");
+        fs::write(&new, b"another build").unwrap();
+        fs::rename(&new, &program).unwrap();
+        assert_eq!(same_program(pid, &program), Some(false));
+        assert_eq!(same_program(pid, &dir.join("missing")), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(same_program(pid, &program), None);
+        // nothing of this test is holding the run lock: nothing is stopped
+        assert_eq!(stop_outdated_runs(&dir, &program, Duration::from_secs(1)), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn rounds_resume_for_twelve_hours() {

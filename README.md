@@ -258,7 +258,9 @@ doesn't lose progress.
 **It uploads files that are already on Drive.** Only files that are missing
 on Drive or differ from it are uploaded; the Activity page shows "Comparing
 … with Drive" while it checks. A file you changed on this computer becomes a
-new version on Drive.
+new version on Drive. Versions before this check sent everything again when
+the first sync had been interrupted; installing an update stops a sync that
+is still running the older version, and the new version carries on with it.
 
 **It says "Not signed in".** Proton's sessions expire now and then. Open the
 window and sign in again; nothing is lost.
