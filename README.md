@@ -217,11 +217,14 @@ What Proton's CLI cannot do yet, so this app can't either:
 
 **Before the first complete sync**, the folder on this computer may already
 hold copies of what is on Drive (a folder you filled before, or an earlier
-setup). Every file is then compared with its copy on Drive (name, size and,
-when Drive knows it, the SHA-1 checksum) and only what is missing or
-different is uploaded. Files uploaded to Drive long ago have no checksum on
-Drive; those count as the same when the name and size match. Without this
-check, Proton's CLI would upload all of those again as new versions.
+setup). Before downloading anything, every folder is then compared with its
+copy on Drive, one folder at a time (name, size and, when Drive knows it, the
+SHA-1 checksum). Each folder that matches turns green right away, so your
+photos show as synced while the rest is still downloading. Afterwards only
+what is missing or different is uploaded. Files uploaded to Drive long ago
+have no checksum on Drive; those count as the same when the name and size
+match. Without this check, Proton's CLI would upload all of those again as
+new versions.
 
 If a sync stops in the middle of a download (a crash, a power cut), files
 that may be incomplete are compared with Drive before anything is uploaded;
@@ -256,8 +259,10 @@ of Proton first, use **Sign out** in the account menu at the bottom of the sideb
 **The folder stays blue (syncing) for a long time.** The first sync of a big
 Drive takes hours. The Activity page says how many items are done and shows
 what is being downloaded, compared with Drive or uploaded right now. Folders
-that are done turn green while the rest is still going. Pausing or restarting
-doesn't lose progress.
+that are done turn green while the rest is still going; files that were
+already on this computer turn green once their folder has been compared with
+Drive, which happens before the downloads. Pausing or restarting doesn't lose
+progress.
 
 **It uploads files that are already on Drive.** Only files that are missing
 on Drive or differ from it are uploaded; the Activity page shows "Comparing

@@ -483,6 +483,87 @@ fn a_stopped_run_is_not_a_failure() {
 }
 
 #[test]
+fn folders_already_on_drive_are_green_while_the_rest_downloads() {
+    // never synced, and the local folder already holds most of Drive (an
+    // earlier run downloaded it): what matches Drive shows as synced at once,
+    // not only after every download is done
+    let w = World::new("early");
+    for (rel, text) in [
+        ("Photos/2023/x.jpg", "x"),
+        ("Photos/2024/a.jpg", "aa"),
+        ("Photos/2024/deep/c.jpg", "ccc"),
+        ("top.txt", "top"),
+    ] {
+        World::put(w.remote(rel), text);
+        World::put(w.local(rel), text);
+    }
+    World::put(w.remote("Later/l.txt"), "on Drive only");
+    World::put(w.local("Photos/2024/mine.jpg"), "only here");
+    World::put(w.local("Other/o.txt"), "only here");
+    World::tick();
+
+    w.ctl("slow", "30");
+    let cancel = Cancel::new();
+    let states = std::thread::scope(|s| {
+        let stopper = cancel.clone();
+        let w = &w;
+        let watcher = s.spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !w.calls().contains("filesystem download") && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // while the first download is still going on
+            let roots = pds_core::status::read_roots(&w.state());
+            let now = pds_core::util::now_secs();
+            let states: Vec<(&str, Option<pds_core::status::State>)> = [
+                "Photos/2023",
+                "Photos/2023/x.jpg",
+                "Photos/2024/a.jpg",
+                "Photos/2024/deep",
+                "Photos/2024/mine.jpg",
+                "Photos/2024",
+                "Photos",
+                "top.txt",
+                "Other",
+            ]
+            .into_iter()
+            .map(|rel| (rel, roots.first().and_then(|r| pds_core::status::path_state(&r.path, &w.local(rel), &r.params, now))))
+            .collect();
+            stopper.cancel();
+            states
+        });
+        let log = |msg: &str| w.log.lock().unwrap().push(msg.to_string());
+        let result = engine::run(&w.config, &w.state(), None, false, false, &cancel, &log);
+        assert!(result.stopped(), "{result:?}\n{}", w.log_text());
+        watcher.join().unwrap()
+    });
+    use pds_core::status::State::{Synced, Syncing};
+    let expected = [
+        ("Photos/2023", Some(Synced)),
+        ("Photos/2023/x.jpg", Some(Synced)),
+        ("Photos/2024/a.jpg", Some(Synced)),
+        ("Photos/2024/deep", Some(Synced)),
+        ("Photos/2024/mine.jpg", Some(Syncing)),
+        ("Photos/2024", Some(Syncing)),
+        ("Photos", Some(Syncing)),
+        ("top.txt", Some(Synced)),
+        ("Other", Some(Syncing)),
+    ];
+    assert_eq!(states, expected, "{}", w.log_text());
+    assert!(w.log_text().contains("compared 5 local folder(s) with Drive: 4 file(s) already there, 1 not yet or different"), "{}", w.log_text());
+
+    // the next run goes on: nothing is compared twice, only what is new goes up
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{}", w.log_text());
+    assert_eq!(uploaded_files(&w), ["Other/o.txt", "Photos/2024/mine.jpg"]);
+    assert_eq!(World::read(w.local("Later/l.txt")), "on Drive only");
+    assert_eq!(w.log_text().matches("local folder(s) with Drive").count(), 1, "compared once: {}", w.log_text());
+    assert!(w.log_text().contains("Photos: 3 file(s) already on Drive, 1 file(s) and 0 empty folder(s) to upload"), "{}", w.log_text());
+    assert_eq!(w.status(), "synced");
+}
+
+#[test]
 fn a_new_pair_creates_its_drive_folder() {
     let mut w = World::new("mkdir");
     World::put(w.local("notes.txt"), "n");

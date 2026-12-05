@@ -33,7 +33,7 @@
 //! file manager's emblems (`pds_status::Cover`), so a folder turns green as
 //! soon as its part of the round is done, and not before.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
@@ -49,7 +49,7 @@ use serde_json::Value;
 
 use crate::cli::{self, Cancel, Cli, CliError, CliResult, TransferProgress};
 use crate::config::{Config, Pair};
-use crate::status::{format_round, skipped_name, Cover, State, ROUND_PROGRESS};
+use crate::status::{format_round, skipped_name, Cover, State, ROOT_KEY, ROUND_PROGRESS};
 use crate::util::{self, now_secs};
 use crate::{desktop, history, notify, paths, recent};
 
@@ -380,6 +380,13 @@ pub struct Round {
     /// Downloads in this round's runs from before `ROUND_MAX_SECS` (fetched
     /// again since): what they wrote still came from Drive.
     pub earlier: BTreeMap<String, Vec<(i64, i64)>>,
+    /// Local folders compared with Drive file by file before the downloads
+    /// (path relative to the local folder, [`ROOT_KEY`] for the folder itself
+    /// → nanoseconds when): the folder is on Drive, and so are the files
+    /// directly in it that changed before then, except those in `differs`.
+    pub checked: BTreeMap<String, i64>,
+    /// Files (relative paths) that comparison found missing on Drive or different.
+    pub differs: BTreeSet<String>,
 }
 
 impl Round {
@@ -398,7 +405,15 @@ impl Round {
                 for (name, window) in round.downloaded {
                     earlier.entry(name).or_default().push(window);
                 }
-                Round { started: now, uploaded: round.uploaded, first_run: round.first_run, earlier, ..Round::default() }
+                Round {
+                    started: now,
+                    uploaded: round.uploaded,
+                    first_run: round.first_run,
+                    earlier,
+                    checked: round.checked,
+                    differs: round.differs,
+                    ..Round::default()
+                }
             }
             None => Round { started: now, ..Round::default() },
         }
@@ -430,7 +445,28 @@ impl Round {
                 }
             }
         }
+        for (dir, &at) in &self.checked {
+            covers.entry(dir.into()).or_default().files_before = Some(at.div_euclid(NS) - 1);
+        }
+        for file in &self.differs {
+            covers.entry(file.into()).or_default().differs = true;
+        }
         covers
+    }
+
+    /// True if the file `rel` (relative to the local folder), changed at `at`
+    /// (nanoseconds), was found on Drive by this round's comparison.
+    fn known_on_drive(&self, rel: &Path, at: i128) -> bool {
+        let Some(parent) = rel.parent().and_then(Path::to_str) else { return false };
+        let parent = if parent.is_empty() { ROOT_KEY } else { parent };
+        rel.to_str().is_some_and(|r| !self.differs.contains(r))
+            && self.checked.get(parent).is_some_and(|&when| at <= when as i128)
+    }
+
+    /// True if the folder `rel` (relative to the local folder), changed at
+    /// `at`, was found on Drive by this round's comparison.
+    fn folder_on_drive(&self, rel: &Path, at: i128) -> bool {
+        rel.to_str().and_then(|r| self.checked.get(r)).is_some_and(|&when| at <= when as i128)
     }
 }
 
@@ -467,6 +503,8 @@ struct PairRun<'a> {
     fetched: std::collections::HashSet<PathBuf>,
     /// What this unfinished round has done so far.
     round: Round,
+    /// When `round` was last written.
+    round_saved: Option<Instant>,
 }
 
 impl PairRun<'_> {
@@ -487,11 +525,25 @@ impl PairRun<'_> {
         self.state.join("download-in-progress")
     }
 
-    fn save_round(&self) {
+    fn save_round(&mut self) {
+        self.round_saved = Some(Instant::now());
         if let Ok(text) = serde_json::to_string(&self.round) {
             let _ = util::write_atomic(&self.state.join(ROUND_FILE), text.as_bytes());
         }
         let _ = util::write_atomic(&self.state.join(ROUND_PROGRESS), &format_round(&self.round.covers()));
+    }
+
+    /// Writes `round` unless it was written less than a second ago.
+    fn save_round_soon(&mut self) {
+        if self.round_saved.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            self.save_round();
+        }
+    }
+
+    /// When a file or folder last changed (`max(mtime, ctime)`), in nanoseconds.
+    fn changed_at(md: &fs::Metadata) -> i128 {
+        let nanos = |secs: i64, nsec: i64| secs as i128 * 1_000_000_000 + nsec as i128;
+        nanos(md.mtime(), md.mtime_nsec()).max(nanos(md.ctime(), md.ctime_nsec()))
     }
 
     /// The top-level item a path below the local folder belongs to.
@@ -831,8 +883,7 @@ impl PairRun<'_> {
     /// this round, whichever is later.
     fn changed_since(&self, stamp: Option<i128>) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let changed = |path: &Path, md: &fs::Metadata| {
-            let nanos = |secs: i64, nsec: i64| secs as i128 * 1_000_000_000 + nsec as i128;
-            let at = nanos(md.mtime(), md.mtime_nsec()).max(nanos(md.ctime(), md.ctime_nsec()));
+            let at = Self::changed_at(md);
             let top = self.top_of(path);
             let top = top.as_deref().unwrap_or_default();
             if self.round.came_from_drive(top, at) {
@@ -886,8 +937,31 @@ impl PairRun<'_> {
     }
 
     fn upload_pass(&mut self, stamp: Option<i128>) -> CliResult<bool> {
-        let (files, dirs) = self.changed_since(stamp);
+        let (mut files, mut dirs) = self.changed_since(stamp);
         let scan = self.scan_time.map(|t| util::nanos(t).clamp(0, i64::MAX as i128) as i64);
+        // never synced completely: what is already on Drive is not sent again
+        let compare = stamp.is_none();
+        // what the comparison before the downloads found on Drive, by top-level item
+        let mut known: BTreeMap<String, usize> = BTreeMap::new();
+        if compare {
+            let on_drive = |path: &Path, folder: bool| {
+                let (Ok(rel), Ok(md)) = (path.strip_prefix(&self.local), fs::symlink_metadata(path)) else { return false };
+                let at = Self::changed_at(&md);
+                if folder {
+                    self.round.folder_on_drive(rel, at)
+                } else {
+                    self.round.known_on_drive(rel, at)
+                }
+            };
+            files.retain(|file| {
+                let keep = !on_drive(file, false);
+                if !keep {
+                    *known.entry(self.top_of(file).unwrap_or_default()).or_default() += 1;
+                }
+                keep
+            });
+            dirs.retain(|dir| !on_drive(dir, true));
+        }
         let mut by_top: BTreeMap<String, (Vec<PathBuf>, Vec<PathBuf>)> = BTreeMap::new();
         for file in files {
             by_top.entry(self.top_of(&file).unwrap_or_default()).or_default().0.push(file);
@@ -905,14 +979,15 @@ impl PairRun<'_> {
             self.save_round();
         }
         if by_top.is_empty() {
-            self.log("upload: no local changes");
+            match known.values().sum::<usize>() {
+                0 => self.log("upload: no local changes"),
+                same => self.log(&format!("upload: nothing to send, {same} local file(s) are on Drive already")),
+            }
             return Ok(true);
         }
         let (file_count, dir_count) =
             by_top.values().fold((0, 0), |(f, d), (files, dirs)| (f + files.len(), d + dirs.len()));
         self.log(&format!("upload: {file_count} changed file(s), {dir_count} changed folder(s) -> {}", self.remote));
-        // never synced completely: what is already on Drive is not sent again
-        let compare = stamp.is_none();
         if compare {
             self.log("  not synced completely yet: comparing with Drive first, so files already there are not sent again");
         }
@@ -923,7 +998,12 @@ impl PairRun<'_> {
             if self.engine.cancel.is_cancelled() {
                 return Err(CliError::Cancelled);
             }
-            let (files, dirs) = if compare { self.not_on_drive(&top, files, dirs)? } else { (files, dirs) };
+            let (files, dirs) = if compare {
+                let known = known.get(&top).copied().unwrap_or(0);
+                self.not_on_drive(&top, known, files, dirs)?
+            } else {
+                (files, dirs)
+            };
             if files.is_empty() && dirs.is_empty() {
                 if let Some(scan) = scan {
                     self.round.uploaded.insert(top, scan);
@@ -967,7 +1047,10 @@ impl PairRun<'_> {
             Err(err @ (CliError::Cancelled | CliError::NotLoggedIn | CliError::Io(_) | CliError::NotFound)) => Err(err),
             Err(err) => {
                 let rel = dir.strip_prefix(&self.local).unwrap_or(dir).display().to_string();
-                self.log(&format!("  could not compare {rel} with Drive ({}); uploading it", util::truncate(&err.to_string(), 200)));
+                self.log(&format!(
+                    "  could not compare {rel} with Drive ({}); its files count as not on Drive yet",
+                    util::truncate(&err.to_string(), 200)
+                ));
                 Ok(Listing::Unknown)
             }
         }
@@ -1002,8 +1085,15 @@ impl PairRun<'_> {
 
     /// Before the first complete sync: of the changed files and empty folders
     /// below the top-level item `top`, the ones that are not on Drive yet or
-    /// differ from it (by size, or by SHA-1 when Drive states one).
-    fn not_on_drive(&mut self, top: &str, files: Vec<PathBuf>, dirs: Vec<PathBuf>) -> CliResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+    /// differ from it (by size, or by SHA-1 when Drive states one). `known`:
+    /// how many more files below it [`Self::check_pass`] found on Drive.
+    fn not_on_drive(
+        &mut self,
+        top: &str,
+        known: usize,
+        files: Vec<PathBuf>,
+        dirs: Vec<PathBuf>,
+    ) -> CliResult<(Vec<PathBuf>, Vec<PathBuf>)> {
         let mut cache: HashMap<PathBuf, Listing> = HashMap::new();
         let mut by_dir: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         for file in files {
@@ -1011,7 +1101,7 @@ impl PairRun<'_> {
             by_dir.entry(parent).or_default().push(file);
         }
         let folders = by_dir.len() + dirs.len();
-        let (mut send_files, mut send_dirs, mut same) = (Vec::new(), Vec::new(), 0usize);
+        let (mut send_files, mut send_dirs, mut same) = (Vec::new(), Vec::new(), known);
         for (done, (dir, files)) in by_dir.into_iter().enumerate() {
             if self.last_progress.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                 self.publish_progress("check", top, format!("folder {} of {folders}", done + 1), Some(done as f64 * 100.0 / folders as f64));
@@ -1047,6 +1137,127 @@ impl PairRun<'_> {
             send_dirs.len()
         ));
         Ok((send_files, send_dirs))
+    }
+
+    /// Before the first complete sync, before downloading: compares the local
+    /// folders with Drive one at a time (name, size and SHA-1), so what is
+    /// already there shows as synced right away instead of only after every
+    /// download, and the upload pass does not compare it again. Folders
+    /// compared earlier in this round and top-level items uploaded in it are
+    /// skipped.
+    fn check_pass(&mut self) -> CliResult<()> {
+        if self.local_tops().is_empty() {
+            return Ok(());
+        }
+        let mut cache: HashMap<PathBuf, Listing> = HashMap::new();
+        let (mut folders, mut same, mut differ) = (0usize, 0usize, 0usize);
+        let mut count = |done: Option<(usize, usize)>| {
+            if let Some((s, d)) = done {
+                folders += 1;
+                same += s;
+                differ += d;
+            }
+        };
+        // the files at the top of the synced folder
+        if !self.round.checked.contains_key(ROOT_KEY) {
+            let item = self.local.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            self.publish_progress("check", &item, "folder 1 of 1".to_string(), Some(0.0));
+            let local = self.local.clone();
+            count(self.check_folder(&local, "", &mut cache)?);
+            self.save_round();
+        }
+        for top in self.local_tops() {
+            let path = self.local.join(&top);
+            if self.round.uploaded.contains_key(&top) || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            // the folders below it, parents first (names that are not UTF-8 are left to the upload pass)
+            let mut dirs = Vec::new();
+            let mut stack = vec![path];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else { continue };
+                let mut below: Vec<PathBuf> = entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .filter(|e| e.file_name().to_str().is_some_and(|n| !self.excluded(n)))
+                    .map(|e| e.path())
+                    .collect();
+                below.sort_by(|a, b| b.cmp(a));
+                stack.extend(below);
+                dirs.push(dir);
+            }
+            dirs.retain(|d| d.strip_prefix(&self.local).ok().and_then(Path::to_str).is_some_and(|r| !self.round.checked.contains_key(r)));
+            let total = dirs.len();
+            for (done, dir) in dirs.into_iter().enumerate() {
+                if self.last_progress.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                    let percent = done as f64 * 100.0 / total as f64;
+                    self.publish_progress("check", &top, format!("folder {} of {total}", done + 1), Some(percent));
+                }
+                let rel = dir.strip_prefix(&self.local).ok().and_then(Path::to_str).unwrap_or_default().to_string();
+                count(self.check_folder(&dir, &rel, &mut cache)?);
+                self.save_round_soon();
+            }
+            cache.clear();
+            self.save_round();
+        }
+        if folders > 0 {
+            self.log(&format!(
+                "compared {folders} local folder(s) with Drive: {same} file(s) already there, {differ} not yet or different"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Compares the files directly in the local folder `dir` (`rel` relative
+    /// to the local folder, empty for the folder itself) with its Drive
+    /// counterpart and records the result in the round. `None` when it is not
+    /// on Drive or could not be compared; otherwise how many files were found
+    /// on Drive and how many not.
+    fn check_folder(&mut self, dir: &Path, rel: &str, cache: &mut HashMap<PathBuf, Listing>) -> CliResult<Option<(usize, usize)>> {
+        // before listing: a file changed after this may differ from the listing
+        let at = util::nanos(std::time::SystemTime::now()).clamp(0, i64::MAX as i128) as i64;
+        let top = rel.split('/').next().unwrap_or_default().to_string();
+        let Listing::Found(entries) = self.listing(dir, cache)? else { return Ok(None) };
+        let Ok(local_entries) = fs::read_dir(dir) else { return Ok(None) };
+        let (mut same, mut differs, mut complete) = (0usize, Vec::new(), true);
+        for entry in local_entries.flatten() {
+            let name = entry.file_name();
+            let Ok(md) = entry.path().symlink_metadata() else { continue };
+            if !md.is_file() || !self.wanted(&name) {
+                continue;
+            }
+            let Some(name) = name.to_str() else {
+                complete = false; // its listing name would be a guess
+                continue;
+            };
+            let file_rel = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
+            let file_top = if rel.is_empty() { name } else { top.as_str() };
+            if self.round.came_from_drive(file_top, Self::changed_at(&md)) {
+                same += 1; // written by this round's download
+                continue;
+            }
+            let candidates: Vec<&Value> =
+                entries.get(name).map(|nodes| nodes.iter().filter(|n| cli::node_type(n) == "file").collect()).unwrap_or_default();
+            if !candidates.is_empty() && matches_any(&entry.path(), &candidates).unwrap_or(false) {
+                same += 1;
+            } else {
+                differs.push(file_rel);
+            }
+        }
+        // only the subfolders are needed from now on
+        if let Some(Listing::Found(entries)) = cache.get_mut(dir) {
+            entries.retain(|_, nodes| {
+                nodes.retain(|n| cli::node_type(n) == "folder");
+                !nodes.is_empty()
+            });
+        }
+        let differ = differs.len();
+        self.round.differs.extend(differs);
+        if complete {
+            let key = if rel.is_empty() { ROOT_KEY } else { rel };
+            self.round.checked.insert(key.to_string(), at);
+        }
+        Ok(Some((same, differ)))
     }
 
     /// Stages only the changed items in a mirror tree, so one CLI call per
@@ -1156,6 +1367,9 @@ impl PairRun<'_> {
 
     fn sync(&mut self, first_run: bool) -> CliResult<bool> {
         self.ensure_remote()?;
+        if self.direction.uploads() && !self.stamp().exists() {
+            self.check_pass()?;
+        }
         let clean = if self.direction.downloads() { self.download_pass()? } else { self.resolve_marker()? };
         if !clean {
             return Ok(false);
@@ -1355,6 +1569,7 @@ impl Engine<'_> {
             last_progress: None,
             fetched: Default::default(),
             round: Round::default(),
+            round_saved: None,
         }
         .run()
     }
@@ -1485,7 +1700,19 @@ mod tests {
         let sleep = ["/usr/bin/sleep", "/bin/sleep"].into_iter().map(Path::new).find(|p| p.is_file()).expect("sleep");
         let program = dir.join("proton-drive-sync");
         fs::copy(sleep, &program).unwrap();
-        let mut child = Command::new(&program).arg("30").spawn().unwrap();
+        // another test thread forking while the copy was open for writing
+        // holds it open for a moment: exec then fails with "text file busy"
+        const ETXTBSY: i32 = 26;
+        let mut tries = 0;
+        let mut child = loop {
+            match Command::new(&program).arg("30").spawn() {
+                Err(e) if e.raw_os_error() == Some(ETXTBSY) && tries < 100 => {
+                    tries += 1;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                other => break other.unwrap(),
+            }
+        };
         let pid = child.id() as i32;
         assert_eq!(same_program(pid, &program), Some(true));
         assert_eq!(same_program(pid, &std::env::current_exe().unwrap()), Some(false));
@@ -1526,11 +1753,31 @@ mod tests {
         round.uploaded.insert("Up".into(), 500 * NS + 300_000_000);
         round.downloaded.insert("Down".into(), (100 * NS + 200_000_000, 110 * NS + 900_000_000));
         round.earlier.insert("Down".into(), vec![(50 * NS, 50 * NS + 10)]); // under a second: nothing sure
+        round.checked.insert("Photos/2024".into(), 700 * NS + 1);
+        round.checked.insert(ROOT_KEY.into(), 800 * NS);
+        round.differs.insert("Photos/2024/new.jpg".into());
         let covers = round.covers();
-        assert_eq!(covers[std::ffi::OsStr::new("Up")], Cover { before: Some(499), windows: vec![] });
-        assert_eq!(covers[std::ffi::OsStr::new("Down")], Cover { before: None, windows: vec![(101, 109)] });
+        let get = |name: &str| covers[std::ffi::OsStr::new(name)].clone();
+        assert_eq!(get("Up"), Cover { before: Some(499), ..Cover::default() });
+        assert_eq!(get("Down"), Cover { windows: vec![(101, 109)], ..Cover::default() });
+        assert_eq!(get("Photos/2024"), Cover { files_before: Some(699), ..Cover::default() });
+        assert_eq!(get(ROOT_KEY), Cover { files_before: Some(799), ..Cover::default() });
+        assert_eq!(get("Photos/2024/new.jpg"), Cover { differs: true, ..Cover::default() });
         let parsed = crate::status::parse_round(&format_round(&covers));
         assert_eq!(parsed, covers);
+
+        // the upload pass trusts the same comparison, to the nanosecond
+        let at = |n: i64| n as i128;
+        assert!(round.known_on_drive(Path::new("Photos/2024/a.jpg"), at(700 * NS + 1)));
+        assert!(!round.known_on_drive(Path::new("Photos/2024/a.jpg"), at(700 * NS + 2)), "changed after it");
+        assert!(!round.known_on_drive(Path::new("Photos/2024/new.jpg"), 0));
+        assert!(!round.known_on_drive(Path::new("Photos/2024/deep/a.jpg"), 0));
+        assert!(round.known_on_drive(Path::new("top.txt"), at(800 * NS)));
+        assert!(round.folder_on_drive(Path::new("Photos/2024"), 0));
+        assert!(!round.folder_on_drive(Path::new("Photos"), 0));
+        // and keeps it when a long round starts its downloads over
+        let later = Round::resume(Some(Round { started: 1, ..round.clone() }), 2 + ROUND_MAX_SECS);
+        assert_eq!((later.checked, later.differs), (round.checked, round.differs));
     }
 
     #[test]

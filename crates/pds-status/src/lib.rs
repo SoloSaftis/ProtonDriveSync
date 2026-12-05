@@ -82,19 +82,52 @@ pub struct Params {
     pub round: Option<BTreeMap<OsString, Cover>>,
 }
 
-/// What an unfinished sync round has already brought in line with Drive
-/// below one top-level item, in unix seconds.
+/// What an unfinished sync round has already brought in line with Drive for
+/// one item, keyed by its path relative to the synced folder (a top-level
+/// item is just its name; [`ROOT_KEY`] is the synced folder itself), in unix
+/// seconds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cover {
-    /// Checked or uploaded: everything changed at or before this is on Drive.
+    /// Checked or uploaded: everything at or below it changed at or before
+    /// this is on Drive.
     pub before: Option<i64>,
-    /// Downloads of it: files written within one of these came from Drive.
+    /// Downloads of it: files below it written within one of these came from Drive.
     pub windows: Vec<(i64, i64)>,
+    /// A folder compared with Drive file by file: it is on Drive, and so are
+    /// the files directly in it changed at or before this (not its subfolders,
+    /// which have their own), except those marked `differs`.
+    pub files_before: Option<i64>,
+    /// A file the comparison found missing on Drive or different.
+    pub differs: bool,
 }
 
+/// Key of the synced folder itself in the round's progress.
+pub const ROOT_KEY: &str = ".";
+
 impl Cover {
+    /// Whether everything at or below this item changed at `changed` is on Drive.
     pub fn covers(&self, changed: i64) -> bool {
         self.before.is_some_and(|b| changed <= b) || self.windows.iter().any(|&(from, to)| from <= changed && changed <= to)
+    }
+}
+
+/// Whether the round's progress says the item at `rel` (relative to the
+/// synced folder), changed at `changed`, is on Drive.
+fn round_covers(round: &BTreeMap<OsString, Cover>, rel: &Path, is_dir: bool, changed: i64) -> bool {
+    let get = |path: &Path| round.get(path.as_os_str());
+    // checked, uploaded or downloaded as part of a folder it is in (or itself)
+    if rel.ancestors().filter(|a| !a.as_os_str().is_empty()).any(|a| get(a).is_some_and(|c| c.covers(changed))) {
+        return true;
+    }
+    // compared with Drive file by file
+    let checked = |dir: &Path| {
+        let key = if dir.as_os_str().is_empty() { Path::new(ROOT_KEY) } else { dir };
+        get(key).and_then(|c| c.files_before).is_some_and(|b| changed <= b)
+    };
+    if is_dir {
+        checked(rel)
+    } else {
+        !get(rel).is_some_and(|c| c.differs) && rel.parent().is_some_and(checked)
     }
 }
 
@@ -129,22 +162,31 @@ fn unescape_name(text: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The `round-progress` file: one line per fact, `U <seconds> - <name>` (checked
-/// or uploaded up to then) or `D <from> <to> <name>` (downloaded then), names
-/// with `\` and newlines escaped.
+/// The `round-progress` file: one line per fact about a relative path,
+/// `U <seconds> - <path>` (checked or uploaded up to then, everything below),
+/// `D <from> <to> <path>` (downloaded then), `F <seconds> - <folder>` (its own
+/// files compared with Drive up to then) or `X - - <file>` (differs from
+/// Drive); paths with `\` and newlines escaped.
 pub fn format_round(covers: &BTreeMap<OsString, Cover>) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, cover) in covers {
         let name = escape_name(name.as_bytes());
-        if let Some(before) = cover.before {
-            out.extend_from_slice(format!("U {before} - ").as_bytes());
+        let mut line = |head: String| {
+            out.extend_from_slice(head.as_bytes());
             out.extend_from_slice(&name);
             out.push(b'\n');
+        };
+        if let Some(before) = cover.before {
+            line(format!("U {before} - "));
+        }
+        if let Some(before) = cover.files_before {
+            line(format!("F {before} - "));
+        }
+        if cover.differs {
+            line("X - - ".to_string());
         }
         for (from, to) in &cover.windows {
-            out.extend_from_slice(format!("D {from} {to} ").as_bytes());
-            out.extend_from_slice(&name);
-            out.push(b'\n');
+            line(format!("D {from} {to} "));
         }
     }
     out
@@ -169,6 +211,11 @@ pub fn parse_round(text: &[u8]) -> BTreeMap<OsString, Cover> {
                 cover.before = cover.before.max(Some(before));
             }
             (b"D", Some(from), Some(to)) if from <= to => covers.entry(name).or_default().windows.push((from, to)),
+            (b"F", Some(before), _) => {
+                let cover = covers.entry(name).or_default();
+                cover.files_before = cover.files_before.max(Some(before));
+            }
+            (b"X", _, _) => covers.entry(name).or_default().differs = true,
             _ => {}
         }
     }
@@ -216,17 +263,18 @@ pub fn skipped_name(name: &[u8]) -> bool {
 }
 
 /// State of one item from the time it last changed (`max(mtime, ctime)`),
-/// without knowing which top-level item it belongs to.
+/// without knowing where in the synced folder it is.
 pub fn item_state(changed: i64, p: &Params, now: i64) -> State {
-    entry_state(None, changed, p, now)
+    entry_state(None, false, changed, p, now)
 }
 
-/// State of one item below the top-level item `top` (`None` for the synced
-/// folder itself) from the time it last changed (`max(mtime, ctime)`).
-pub fn entry_state(top: Option<&OsStr>, changed: i64, p: &Params, now: i64) -> State {
-    let covered = || {
-        let round = p.round.as_ref();
-        top.and_then(|t| round?.get(t)).is_some_and(|cover| cover.covers(changed))
+/// State of the file or folder (`is_dir`) at `rel`, relative to the synced
+/// folder (`None` for the synced folder itself), from the time it last
+/// changed (`max(mtime, ctime)`).
+pub fn entry_state(rel: Option<&Path>, is_dir: bool, changed: i64, p: &Params, now: i64) -> State {
+    let covered = || match (&p.round, rel) {
+        (Some(round), Some(rel)) => round_covers(round, rel, is_dir, changed),
+        _ => false,
     };
     let pending = match (&p.round, p.synced_until) {
         // this round already checked, uploaded or downloaded it
@@ -253,10 +301,10 @@ fn changed_time(md: &fs::Metadata) -> i64 {
     md.mtime().max(md.ctime())
 }
 
-/// `top`: the top-level item `path` is in (`None` for the synced folder).
+/// `rel`: `path` relative to the synced folder (`None` for the synced folder).
 fn scan_dir(
     path: &Path,
-    top: Option<&OsStr>,
+    rel: Option<&Path>,
     own: &fs::Metadata,
     p: &Params,
     now: i64,
@@ -278,11 +326,14 @@ fn scan_dir(
             let child = entry.path();
             let Ok(md) = fs::symlink_metadata(&child) else { continue };
             let file_type = md.file_type();
-            let child_top = Some(top.unwrap_or(name.as_os_str()));
+            let child_rel = match rel {
+                Some(rel) => rel.join(&name),
+                None => PathBuf::from(&name),
+            };
             let state = if file_type.is_dir() {
-                scan_dir(&child, child_top, &md, p, now, out)
+                scan_dir(&child, Some(&child_rel), &md, p, now, out)
             } else if file_type.is_file() {
-                entry_state(child_top, changed_time(&md), p, now)
+                entry_state(Some(&child_rel), false, changed_time(&md), p, now)
             } else {
                 continue; // symlinks and special files are not synced
             };
@@ -292,8 +343,8 @@ fn scan_dir(
     // The folder's own date matters when it is empty (a new empty folder still
     // has to be uploaded) and during the first sync (entries still arriving).
     // The synced folder's own date says nothing: its state is the run's.
-    if (empty || p.synced_until.is_none()) && (top.is_some() || p.round.is_none()) {
-        worst = worst.max(entry_state(top, changed_time(own), p, now));
+    if (empty || p.synced_until.is_none()) && (rel.is_some() || p.round.is_none()) {
+        worst = worst.max(entry_state(rel, true, changed_time(own), p, now));
     }
     out.insert(path.to_path_buf(), worst);
     worst
@@ -327,12 +378,12 @@ pub fn path_state(root: &Path, path: &Path, p: &Params, now: i64) -> Option<Stat
     if path.file_name().is_some_and(|n| skipped_name(n.as_bytes())) {
         return None;
     }
-    let top = top_of(root, path);
+    let rel = path.strip_prefix(root).ok().filter(|r| !r.as_os_str().is_empty());
     if md.file_type().is_dir() {
         let mut below = HashMap::new();
-        Some(scan_dir(path, top, &md, p, now, &mut below))
+        Some(scan_dir(path, rel, &md, p, now, &mut below))
     } else if md.file_type().is_file() {
-        Some(entry_state(top, changed_time(&md), p, now))
+        Some(entry_state(rel, false, changed_time(&md), p, now))
     } else {
         None
     }
@@ -343,8 +394,8 @@ pub fn path_state(root: &Path, path: &Path, p: &Params, now: i64) -> Option<Stat
 /// everything below them).
 pub fn count_unsynced(root: &Path, p: &Params, now: i64, skip: &dyn Fn(&OsStr) -> bool) -> usize {
     let mut count = 0;
-    let mut stack: Vec<(PathBuf, Option<OsString>)> = vec![(root.to_path_buf(), None)];
-    while let Some((dir, top)) = stack.pop() {
+    let mut stack: Vec<(PathBuf, Option<PathBuf>)> = vec![(root.to_path_buf(), None)];
+    while let Some((dir, rel)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         let mut empty = true;
         for entry in entries.flatten() {
@@ -357,18 +408,21 @@ pub fn count_unsynced(root: &Path, p: &Params, now: i64, skip: &dyn Fn(&OsStr) -
                 continue;
             }
             let Ok(md) = fs::symlink_metadata(entry.path()) else { continue };
-            let child_top = top.clone().unwrap_or_else(|| name.clone());
+            let child_rel = match &rel {
+                Some(rel) => rel.join(&name),
+                None => PathBuf::from(&name),
+            };
             if md.file_type().is_dir() {
-                stack.push((entry.path(), Some(child_top)));
+                stack.push((entry.path(), Some(child_rel)));
             } else if md.file_type().is_file()
-                && entry_state(Some(&child_top), changed_time(&md), p, now) != State::Synced
+                && entry_state(Some(&child_rel), false, changed_time(&md), p, now) != State::Synced
             {
                 count += 1;
             }
         }
         if empty {
-            if let (Some(top), Ok(md)) = (&top, fs::symlink_metadata(&dir)) {
-                if entry_state(Some(top), changed_time(&md), p, now) != State::Synced {
+            if let (Some(rel), Ok(md)) = (&rel, fs::symlink_metadata(&dir)) {
+                if entry_state(Some(rel), true, changed_time(&md), p, now) != State::Synced {
                     count += 1;
                 }
             }
@@ -486,7 +540,8 @@ pub fn query(roots: &[Root], scan: Option<&Scan>, path: &Path, now: i64) -> Answ
             None => Answer::UnknownDir,
         }
     } else if file_type.is_file() {
-        Answer::State(entry_state(top_of(&root.path, path), changed_time(&md), &root.params, now))
+        let rel = path.strip_prefix(&root.path).ok().filter(|r| !r.as_os_str().is_empty());
+        Answer::State(entry_state(rel, false, changed_time(&md), &root.params, now))
     } else {
         Answer::None
     }
@@ -587,7 +642,15 @@ mod tests {
     }
 
     fn cover(before: Option<i64>, windows: &[(i64, i64)]) -> Cover {
-        Cover { before, windows: windows.to_vec() }
+        Cover { before, windows: windows.to_vec(), ..Default::default() }
+    }
+
+    fn checked(before: i64) -> Cover {
+        Cover { files_before: Some(before), ..Default::default() }
+    }
+
+    fn differs() -> Cover {
+        Cover { differs: true, ..Default::default() }
     }
 
     #[test]
@@ -596,9 +659,13 @@ mod tests {
         covers.insert(OsString::from("Photos"), cover(Some(100), &[(10, 20), (30, 40)]));
         covers.insert(OsString::from("odd name\\with\nnewline and  spaces"), cover(None, &[(5, 6)]));
         covers.insert(OsString::from("only uploaded"), cover(Some(7), &[]));
+        covers.insert(OsString::from("."), checked(70));
+        covers.insert(OsString::from("Photos/2024"), Cover { files_before: Some(80), differs: true, ..cover(None, &[]) });
+        covers.insert(OsString::from("Photos/2024/new.jpg"), differs());
         let text = format_round(&covers);
-        assert_eq!(text.iter().filter(|&&b| b == b'\n').count(), 5);
+        assert_eq!(text.iter().filter(|&&b| b == b'\n').count(), 9);
         assert_eq!(parse_round(&text), covers);
+        assert!(parse_round(b"F x - bad\nX - -\nF 5 -\n").is_empty());
         assert!(parse_round(b"junk\nD 9 1 backwards\nU x - bad\nU 5 -\n").is_empty());
         assert!(cover(Some(100), &[(150, 160)]).covers(100));
         assert!(!cover(Some(100), &[(150, 160)]).covers(101));
@@ -612,25 +679,41 @@ mod tests {
         covers.insert(OsString::from("checked"), cover(Some(1000), &[]));
         covers.insert(OsString::from("downloaded"), cover(None, &[(900, 950)]));
         let syncing = params(State::Syncing, None).with_round(Some(covers.clone()));
-        fn top(name: &str) -> Option<&OsStr> {
-            Some(OsStr::new(name))
+        fn top(name: &str) -> Option<&Path> {
+            Some(Path::new(name))
         }
-        assert_eq!(entry_state(top("checked"), 1000, &syncing, 5000), State::Synced);
-        assert_eq!(entry_state(top("checked"), 1001, &syncing, 5000), State::Syncing, "changed after the check");
-        assert_eq!(entry_state(top("downloaded"), 920, &syncing, 5000), State::Synced);
-        assert_eq!(entry_state(top("downloaded"), 800, &syncing, 5000), State::Syncing, "was here before, not checked yet");
-        assert_eq!(entry_state(top("not yet"), 10, &syncing, 5000), State::Syncing, "settled long ago, but not checked");
-        assert_eq!(entry_state(None, 10, &syncing, 5000), State::Syncing);
+        let file = |rel, changed, p| entry_state(top(rel), false, changed, p, 5000);
+        assert_eq!(file("checked", 1000, &syncing), State::Synced);
+        assert_eq!(file("checked", 1001, &syncing), State::Syncing, "changed after the check");
+        assert_eq!(file("checked/deep/a.jpg", 1000, &syncing), State::Synced, "everything below a top-level folder");
+        assert_eq!(file("downloaded", 920, &syncing), State::Synced);
+        assert_eq!(file("downloaded", 800, &syncing), State::Syncing, "was here before, not checked yet");
+        assert_eq!(file("not yet", 10, &syncing), State::Syncing, "settled long ago, but not checked");
+        assert_eq!(entry_state(None, true, 10, &syncing, 5000), State::Syncing);
         let failed = params(State::Failed, None).with_round(Some(covers.clone()));
-        assert_eq!(entry_state(top("not yet"), 10, &failed, 5000), State::Failed);
-        assert_eq!(entry_state(top("checked"), 10, &failed, 5000), State::Synced);
+        assert_eq!(file("not yet", 10, &failed), State::Failed);
+        assert_eq!(file("checked", 10, &failed), State::Synced);
         let stopped = params(State::Paused, None).with_round(Some(covers.clone()));
-        assert_eq!(entry_state(top("not yet"), 10, &stopped, 5000), State::Paused);
+        assert_eq!(file("not yet", 10, &stopped), State::Paused);
         // after a completed sync, a later unfinished round only adds what it did
-        let later = params(State::Syncing, Some(500)).with_round(Some(covers));
-        assert_eq!(entry_state(top("not yet"), 400, &later, 5000), State::Synced);
-        assert_eq!(entry_state(top("not yet"), 600, &later, 5000), State::Syncing);
-        assert_eq!(entry_state(top("checked"), 600, &later, 5000), State::Synced);
+        let later = params(State::Syncing, Some(500)).with_round(Some(covers.clone()));
+        assert_eq!(file("not yet", 400, &later), State::Synced);
+        assert_eq!(file("not yet", 600, &later), State::Syncing);
+        assert_eq!(file("checked", 600, &later), State::Synced);
+
+        // folders compared with Drive one by one, before the downloads finish
+        covers.insert(OsString::from("Photos/2024"), checked(1000));
+        covers.insert(OsString::from("Photos/2024/new.jpg"), differs());
+        covers.insert(OsString::from("."), checked(1000));
+        let syncing = params(State::Syncing, None).with_round(Some(covers));
+        assert_eq!(file("Photos/2024/a.jpg", 990, &syncing), State::Synced, "the same file is on Drive");
+        assert_eq!(file("Photos/2024/a.jpg", 1001, &syncing), State::Syncing, "changed after the check");
+        assert_eq!(file("Photos/2024/new.jpg", 990, &syncing), State::Syncing, "not on Drive yet");
+        assert_eq!(file("Photos/2024/deep/a.jpg", 990, &syncing), State::Syncing, "only the folder's own files");
+        assert_eq!(file("Photos/a.jpg", 990, &syncing), State::Syncing, "its parent is not checked");
+        assert_eq!(entry_state(top("Photos/2024"), true, 990, &syncing, 5000), State::Synced, "an empty checked folder");
+        assert_eq!(entry_state(top("Photos"), true, 990, &syncing, 5000), State::Syncing);
+        assert_eq!(file("notes.txt", 990, &syncing), State::Synced, "a file at the top, checked with the synced folder");
 
         // folders: green only where the round is done
         let root = temp_dir("round");
@@ -655,6 +738,20 @@ mod tests {
         let roots = vec![Root { path: root.clone(), params: p.clone() }];
         assert_eq!(query(&roots, None, &root.join("done/deep/a.txt"), t), Answer::State(State::Synced));
         assert_eq!(query(&roots, None, &root.join("waiting/deep/a.txt"), t), Answer::State(State::Syncing));
+        // folders compared with Drive turn green before their top-level folder is done
+        let mut covers = p.round.clone().unwrap();
+        covers.insert(OsString::from("waiting/deep"), checked(t + 5));
+        let p = params(State::Syncing, None).with_round(Some(covers.clone()));
+        let scan = scan_tree(&root, &p, t);
+        assert_eq!(scan[&root.join("waiting/deep")], State::Synced);
+        assert_eq!(scan[&root.join("waiting")], State::Syncing, "not compared itself yet");
+        covers.insert(OsString::from("waiting"), checked(t + 5));
+        covers.insert(OsString::from(ROOT_KEY), checked(t + 5));
+        let p = params(State::Syncing, None).with_round(Some(covers));
+        let scan = scan_tree(&root, &p, t);
+        assert_eq!(scan[&root.join("waiting")], State::Synced);
+        assert_eq!(path_state(&root, &root.join("top.txt"), &p, t), Some(State::Synced));
+        assert_eq!(scan[&root], State::Syncing, "the synced folder shows the run");
         // the same tree once the round is complete
         let p = params(State::Synced, Some(t + 5));
         let scan = scan_tree(&root, &p, t);
