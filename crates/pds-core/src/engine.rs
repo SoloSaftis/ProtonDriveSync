@@ -104,6 +104,10 @@ pub struct Progress {
     pub updated: i64,
 }
 
+/// A `check` step's detail while Drive is asked what changed since the last
+/// sync (the folders' totals): a few requests, seconds unless Drive is slow.
+pub const LOOKING_FOR_CHANGES: &str = "looking for changes";
+
 impl Progress {
     pub fn load(state_dir: &Path) -> Option<Progress> {
         serde_json::from_str(&fs::read_to_string(state_dir.join("progress.json")).ok()?).ok()
@@ -1475,7 +1479,7 @@ impl PairRun<'_> {
         let local = self.local.clone();
         let here = move |name: &String| fs::symlink_metadata(local.join(name)).is_ok();
         let item = self.local.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        self.publish_progress("check", &item, "looking for changes".to_string(), None);
+        self.publish_progress("check", &item, LOOKING_FOR_CHANGES.to_string(), None);
         // the whole folder's totals, before anything below it is looked at
         let root = read_totals(self.engine.cli, self.engine.cancel, &self.remote)?;
         if root.is_some() && root == seen.root && seen.files.iter().all(&here) && seen.items.iter().all(|(name, item)| self.kept(name, item, now)) {

@@ -47,12 +47,19 @@ struct PairView {
     last_success: Option<i64>,
 }
 
+/// After this many seconds without an answer to "what changed?", the window
+/// says it is waiting for Drive (the question takes a few seconds, unless
+/// Drive tells the CLI to slow down: then the CLI waits, for minutes).
+const SLOW_ANSWER_SECS: i64 = 30;
+
 /// Everything the pages show; widgets are rebuilt only when this changes.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Snapshot {
     running: bool,
     paused: bool,
     progress: Option<Progress>,
+    /// Drive was asked what changed and has not answered for a while.
+    slow_answer: bool,
     pairs: Vec<PairView>,
     history: Vec<Entry>,
     /// When `recent.json` last changed.
@@ -72,10 +79,13 @@ impl Snapshot {
         let mut history = history::load(&state_dir);
         history.reverse();
         history.truncate(6);
+        let progress = if running { Progress::load(&state_dir) } else { None };
+        let slow_answer = progress.as_ref().is_some_and(|p| asking_drive(p) && util::now_secs() - p.updated > SLOW_ANSWER_SECS);
         Snapshot {
             running,
             paused: config.paused,
-            progress: if running { Progress::load(&state_dir) } else { None },
+            progress,
+            slow_answer,
             pairs: config
                 .pairs
                 .iter()
@@ -174,8 +184,19 @@ impl Snapshot {
                 "upload" => "Uploading",
                 _ => "Working on",
             };
+            if asking_drive(progress) {
+                return if self.slow_answer {
+                    "Waiting for Proton Drive to answer; this can take minutes when Drive asks programs to slow down".to_string()
+                } else {
+                    "Asking Proton Drive what is new".to_string()
+                };
+            }
             if progress.phase == "check" {
                 return format!("Comparing {} with Drive ({})", progress.item, progress.detail);
+            }
+            if progress.phase == "download" && progress.detail.is_empty() {
+                // the CLI goes through the Drive folder first and says nothing until it fetches something
+                return format!("Looking through {} on Proton Drive for new files", progress.item);
             }
             return if progress.detail.is_empty() {
                 format!("{what} {}", progress.item)
@@ -204,6 +225,11 @@ impl Snapshot {
             _ => headline,
         }
     }
+}
+
+/// The run is asking Drive what changed since the last sync.
+fn asking_drive(progress: &Progress) -> bool {
+    progress.phase == "check" && progress.detail == engine::LOOKING_FOR_CHANGES
 }
 
 fn pair_subtitle(pair: &PairView, running: bool, paused: bool, stopped: bool) -> String {
@@ -338,7 +364,7 @@ impl SyncPage {
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .lines(3)
+            .lines(4)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["pd-activity-detail"])
             .build();

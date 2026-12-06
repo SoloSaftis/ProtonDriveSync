@@ -5,8 +5,9 @@ state emblems (data/icons/emblem-protonsync-*.svg):
 - data/icons/status/<state>.svg: the icon with the state's badge in the lower
   right corner, rendered to data/icons/<state>.png (256 px) for Dolphin's
   Places entry and folder icons;
-- data/icons/tray/<state>-<size>.png: the tray pictures. "synced" is the plain
-  icon; "syncing", "failed" and "paused" (syncing stopped) carry their badge;
+- data/icons/tray/<state>-<size>.png: the tray pictures: the icon with the
+  state's badge (a green check when everything is synced), drawn larger than
+  in the status pictures so it can be read at tray size;
 - data/icons/apps/<size>/io.github.solosaftis.ProtonDriveSync.png: the app icon
   as pictures for the fixed-size icon folders (hicolor/<size>x<size>/apps). A
   desktop shell that started before the icon was first installed only knows
@@ -59,7 +60,7 @@ for state in STATES:
     # at tray size (22-32 px) the badge needs more room to be readable
     tray_badge = f'<svg x="106" y="106" width="150" height="150" viewBox="{emblem_box}">{emblem_body}</svg>'
     for name, parts in ((f"status/{state}.svg", [app, badge]),
-                        (f"tray/{state}.svg", [app] if state == "synced" else [app, tray_badge])):
+                        (f"tray/{state}.svg", [app, tray_badge])):
         out = icons / name
         out.write_text(
             '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">\n'

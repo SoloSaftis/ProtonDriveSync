@@ -48,8 +48,9 @@ impl ksni::Tray for PdsTray {
         pds_core::APP_NAME.into()
     }
 
-    /// The app icon, with a badge while syncing, after a failure or
-    /// while syncing is stopped.
+    /// The app icon with the state's badge: a green check when everything is
+    /// synced, others while syncing, after a failure or while syncing is
+    /// stopped.
     /// Sent as pictures rather than an icon name, so the panel cannot pick
     /// another icon or fail to find this one; the name is only a fallback.
     fn icon_name(&self) -> String {
@@ -57,8 +58,7 @@ impl ksni::Tray for PdsTray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let state = self.state.as_str();
-        self.pixmaps.iter().find(|(s, _)| *s == state).or(self.pixmaps.first()).map(|(_, icons)| icons.clone()).unwrap_or_default()
+        pictures_for(&self.pixmaps, &self.state)
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -107,6 +107,13 @@ impl ksni::Tray for PdsTray {
         menu.push(item("Quit", "application-exit", || Msg::Quit));
         menu
     }
+}
+
+/// The pictures of `state`. A state without pictures gets those of
+/// `syncing`: the green check of `synced` is never shown for anything else.
+fn pictures_for(pixmaps: &[(&'static str, Vec<ksni::Icon>)], state: &str) -> Vec<ksni::Icon> {
+    let of = |wanted: &str| pixmaps.iter().find(|(s, icons)| *s == wanted && !icons.is_empty()).map(|(_, icons)| icons.clone());
+    of(state).or_else(|| of("syncing")).unwrap_or_default()
 }
 
 pub struct TrayHandle {
@@ -175,4 +182,23 @@ pub fn start(ctx: &Rc<Ctx>, window: &adw::ApplicationWindow, app: &adw::Applicat
         }
     });
     Some(TrayHandle { handle })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_synced_state_shows_the_green_check() {
+        let picture = |size: i32| vec![ksni::Icon { width: size, height: size, data: Vec::new() }];
+        let pixmaps = vec![("synced", picture(1)), ("syncing", picture(2)), ("failed", picture(3)), ("paused", Vec::new())];
+        let shown = |state: &str| pictures_for(&pixmaps, state).first().map(|icon| icon.width);
+        assert_eq!(shown("synced"), Some(1));
+        assert_eq!(shown("syncing"), Some(2));
+        assert_eq!(shown("failed"), Some(3));
+        // a state whose pictures are missing, or one that is not known
+        assert_eq!(shown("paused"), Some(2));
+        assert_eq!(shown("something else"), Some(2));
+        assert!(pictures_for(&[("synced", picture(1))], "failed").is_empty());
+    }
 }

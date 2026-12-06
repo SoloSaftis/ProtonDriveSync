@@ -393,9 +393,17 @@ pub fn path_state(root: &Path, path: &Path, p: &Params, now: i64) -> Option<Stat
 /// green, leaving out the names `skip` says are never synced (they and
 /// everything below them).
 pub fn count_unsynced(root: &Path, p: &Params, now: i64, skip: &dyn Fn(&OsStr) -> bool) -> usize {
-    let mut count = 0;
-    let mut stack: Vec<(PathBuf, Option<PathBuf>)> = vec![(root.to_path_buf(), None)];
-    while let Some((dir, rel)) = stack.pop() {
+    unsynced_by_top(root, p, now, skip).values().sum()
+}
+
+/// What [`count_unsynced`] counts, for each top-level item of the synced
+/// folder `root` (a folder with everything below it, or a file). Every
+/// top-level item that is synced has an entry, 0 when all of it is green.
+pub fn unsynced_by_top(root: &Path, p: &Params, now: i64, skip: &dyn Fn(&OsStr) -> bool) -> BTreeMap<OsString, usize> {
+    let mut counts: BTreeMap<OsString, usize> = BTreeMap::new();
+    // (folder, its path relative to `root`, the top-level item it is in)
+    let mut stack: Vec<(PathBuf, Option<PathBuf>, Option<OsString>)> = vec![(root.to_path_buf(), None, None)];
+    while let Some((dir, rel, top)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         let mut empty = true;
         for entry in entries.flatten() {
@@ -412,23 +420,24 @@ pub fn count_unsynced(root: &Path, p: &Params, now: i64, skip: &dyn Fn(&OsStr) -
                 Some(rel) => rel.join(&name),
                 None => PathBuf::from(&name),
             };
+            let top = top.clone().unwrap_or_else(|| name.clone());
             if md.file_type().is_dir() {
-                stack.push((entry.path(), Some(child_rel)));
-            } else if md.file_type().is_file()
-                && entry_state(Some(&child_rel), false, changed_time(&md), p, now) != State::Synced
-            {
-                count += 1;
+                counts.entry(top.clone()).or_default();
+                stack.push((entry.path(), Some(child_rel), Some(top)));
+            } else if md.file_type().is_file() {
+                let waits = entry_state(Some(&child_rel), false, changed_time(&md), p, now) != State::Synced;
+                *counts.entry(top).or_default() += usize::from(waits);
             }
         }
         if empty {
-            if let (Some(rel), Ok(md)) = (&rel, fs::symlink_metadata(&dir)) {
+            if let (Some(rel), Some(top), Ok(md)) = (&rel, &top, fs::symlink_metadata(&dir)) {
                 if entry_state(Some(rel), true, changed_time(&md), p, now) != State::Synced {
-                    count += 1;
+                    *counts.entry(top.clone()).or_default() += 1;
                 }
             }
         }
     }
-    count
+    counts
 }
 
 /// One synced folder as described by its state files.
@@ -779,6 +788,12 @@ mod tests {
         covers.insert(OsString::from("a"), cover(Some(t + 10), &[]));
         let p = params(State::Syncing, None).with_round(Some(covers));
         assert_eq!(count_unsynced(&root, &p, t, &skip), 2, "top.txt and the empty folder");
+        // the same, for each top-level item: what is skipped has no entry
+        let by_top: Vec<(String, usize)> = unsynced_by_top(&root, &p, t, &skip).into_iter().map(|(name, n)| (name.to_string_lossy().into_owned(), n)).collect();
+        assert_eq!(by_top, [("a".to_string(), 0), ("empty".to_string(), 1), ("top.txt".to_string(), 1)]);
+        let before = params(State::Synced, Some(t - 10));
+        let by_top = unsynced_by_top(&root, &before, t, &skip);
+        assert_eq!(by_top.get(OsStr::new("a")), Some(&2), "1.txt deep inside and 2.txt");
         fs::remove_dir_all(&root).unwrap();
     }
 

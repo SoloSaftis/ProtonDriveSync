@@ -155,8 +155,10 @@ To see what the installer would do without changing anything:
 3. **The first sync** downloads everything on Drive that isn't on this
    computer yet. With a lot of data this can take hours; you can keep
    working, pause, or shut down, and the next sync carries on where it
-   stopped. The top of the Activity page says how far it is ("3 of 12 items
-   done"), and each folder in Dolphin turns green as soon as it is done.
+   stopped. The top of the Activity page says how far it is: how many of
+   the items here are on Proton Drive, and how many have been checked for
+   new files there. A folder in Dolphin turns green as soon as everything
+   in it is on Drive.
 
 ## Using it
 
@@ -172,9 +174,10 @@ To see what the installer would do without changing anything:
 | **Help** | Proton's guides, the log folder, and diagnostic info to copy into a bug report. |
 | **Your account** (bottom of the sidebar) | A menu with **Account and storage** (who is signed in, storage used, type your plan's size, sign out), **About**, Open Drive in the browser, Sign out and Quit. |
 
-**The tray icon** shows the state and has Sync now, Pause syncing and Quit.
-Closing the window keeps the app in the tray. **Quit** pauses syncing until
-you open the app again and click **Resume sync**.
+**The tray icon** shows the state as a badge on the icon (a green check when
+everything is synced) and has Sync now, Pause syncing and Quit. Closing the
+window keeps the app in the tray. **Quit** pauses syncing until you open the
+app again and click **Resume sync**.
 
 **The states** (in the window, the tray, and in Dolphin on KDE):
 
@@ -304,7 +307,8 @@ of Proton first, use **Sign out** in the account menu at the bottom of the sideb
 ## Questions and problems
 
 **The folder stays blue (syncing) for a long time.** The first sync of a big
-Drive takes hours. The Activity page says how many items are done and shows
+Drive takes hours. The Activity page says how many of the items here are on
+Proton Drive and how many have been checked for new files there, and shows
 what is being downloaded, compared with Drive or uploaded right now. Folders
 that are done turn green while the rest is still going; files that were
 already on this computer turn green once their folder has been compared with
@@ -349,11 +353,23 @@ update of this app if the two do not work together.
 **There are no emblems in Dolphin.** Run the `sudo install …` line the
 installer printed, then close and reopen Dolphin (`kquitapp6 dolphin`).
 
-**Dolphin shows green, but the window says it is not synced yet.** Dolphin
-loads the emblem plugin once, when it opens: windows that were open while the
-app was updated keep the older plugin's rules, which could show folders green
-too early. The Activity page then says "Dolphin shows old sync marks". Close
-every Dolphin window and open Dolphin again; the marks then match the window.
+**Dolphin shows green, but the window says it is not synced yet.** During the
+first sync that is as it should be. Green means that what is in a folder on
+this computer is on Proton Drive. The first sync is finished only when Drive
+has also been looked through for files that are not on this computer yet,
+one top-level folder after the other; the Activity page says how many are
+checked ("everything here is on Proton Drive, 3 of 8 items are checked for
+new files there"). There is one other cause: Dolphin loads the emblem plugin
+once, when it opens, so windows that were open while the app was updated keep
+the older plugin's rules, which could show folders green too early. The
+Activity page then says "Dolphin shows old sync marks". Close every Dolphin
+window and open Dolphin again; the marks then match the window.
+
+**It says "Waiting for Proton Drive to answer" for minutes.** Proton Drive
+limits how much a program may ask of it in a short time. After a lot of work,
+such as the first sync of a big Drive, it tells Proton's CLI to wait, usually
+for a few minutes. The sync goes on by itself; stopping and starting it again
+does not make it faster.
 
 **Something failed.** The Activity page lists the errors. **Help → Copy
 diagnostic info** copies the versions and the last runs (no account details)

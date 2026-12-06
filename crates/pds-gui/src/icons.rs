@@ -35,8 +35,9 @@ const ACTIONS: [(&str, &str); 4] = [
 ];
 
 /// Tray pictures per sync state (rendered by scripts/make-status-icons.py):
-/// the plain icon when synced, with a badge while syncing, after a failure or
-/// while syncing is stopped.
+/// the app icon with the state's badge: a green check when everything is
+/// synced, and others while syncing, after a failure or while syncing is
+/// stopped.
 const TRAY: [(&str, [&[u8]; 3]); 4] = [
     ("synced", [
         include_bytes!("../../../data/icons/tray/synced-32.png"),
@@ -127,6 +128,26 @@ mod tests {
             for png in pngs {
                 assert!(png.starts_with(b"\x89PNG"));
             }
+        }
+    }
+
+    /// Every state's tray picture carries that state's badge in the lower
+    /// right corner (a green one when synced). The point looked at is inside
+    /// the badge's coloured disc and clear of its white sign.
+    #[test]
+    fn tray_pictures_carry_the_badge_of_their_state() {
+        let colours = [("synced", [0x27, 0xae, 0x60]), ("syncing", [0x29, 0x80, 0xb9]), ("failed", [0xda, 0x44, 0x53]), ("paused", [0x7f, 0x8c, 0x8d])];
+        let pixmaps = tray_pixmaps();
+        assert_eq!(pixmaps.len(), colours.len());
+        for (state, colour) in colours {
+            let (_, icons) = pixmaps.iter().find(|(s, _)| *s == state).unwrap();
+            assert_eq!(icons.len(), 3, "{state}");
+            let icon = icons.iter().find(|icon| icon.width == 128 && icon.height == 128).unwrap();
+            assert_eq!(icon.data.len(), 128 * 128 * 4, "{state}");
+            let at = (64 * 128 + 90) * 4; // x 90, y 64
+            let [alpha, rgb @ ..] = [icon.data[at], icon.data[at + 1], icon.data[at + 2], icon.data[at + 3]];
+            assert_eq!(alpha, 255, "{state}");
+            assert!(rgb.iter().zip(colour).all(|(got, want)| got.abs_diff(want) <= 4), "{state}: {rgb:?}");
         }
     }
 
