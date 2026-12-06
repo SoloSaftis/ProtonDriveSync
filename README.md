@@ -76,6 +76,23 @@ few minutes.
 
 You don't need to sign in yet; the app does that with you.
 
+Proton Drive Sync is made for and tested with **version 0.9.0** of the CLI;
+older versions are not supported. Proton's download page offers only the
+newest version. If that is a later one and the app has trouble with it, get
+0.9.0: Proton keeps the earlier versions too, each at its own address. This
+is the one for 64-bit Intel and AMD computers (for ARM, write `linux-arm64`
+in place of `linux-x64`):
+
+<https://proton.me/download/drive/cli/0.9.0/linux-x64/proton-drive>
+
+To check that the file you installed is Proton's 0.9.0 for `linux-x64`,
+compare it with the checksum Proton published for it. This prints `OK` when
+they are the same:
+
+```sh
+echo "3533025ba69ae112b64e3e01fbcc1ad0688136a4043f6cf6a72886967d85fdcd9ec235479c2e113171614be5225bfba93427509a05ca5aa6071d924fa7e91ca8  $HOME/.local/bin/proton-drive" | sha512sum -c
+```
+
 ### 2. Install what the build needs
 
 Pick your Linux. The second line is for the Dolphin emblems on KDE Plasma;
@@ -313,6 +330,18 @@ is still running the older version, and the new version carries on with it.
 
 **It says "Not signed in".** Proton's sessions expire now and then. Open the
 window and sign in again; nothing is lost.
+
+**It stopped working after Proton's CLI was replaced with a newer one.** This
+app reads what the CLI prints, and Proton changes that from time to time. Put
+version 0.9.0 back (see [Install Proton's CLI](#1-install-protons-cli)) and
+say which version did not work in a
+[bug report](https://github.com/SoloSaftis/ProtonDriveSync/issues). Going
+back will not help forever: Proton has
+[announced](https://github.com/ProtonDriveApps/sdk#current-status) a change
+to Drive's encryption, expected around the end of 2026 or early 2027, and
+says that programs made for the old encryption stop working with Drive then.
+From then on a CLI version made for the new encryption is needed, and an
+update of this app if the two do not work together.
 
 **The tray icon doesn't show on GNOME.** Install the AppIndicator extension
 (see above).
