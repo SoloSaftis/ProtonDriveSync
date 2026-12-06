@@ -15,7 +15,7 @@ use pds_core::{paths, recent, util};
 
 use crate::common::{self, Ctx};
 use crate::tray::TrayHandle;
-use crate::{actions, icons, pair_dialog};
+use crate::{actions, held, icons, pair_dialog};
 
 thread_local! {
     /// Set by anything that changed what the pages show.
@@ -68,6 +68,9 @@ struct Snapshot {
     verdict: Option<Verdict>,
     /// Dolphin windows still showing an older emblem plugin's marks.
     old_dolphins: usize,
+    /// Files that are here and no longer on Drive, and wait for the
+    /// person's decision.
+    held: Vec<held::HeldView>,
 }
 
 impl Snapshot {
@@ -105,6 +108,7 @@ impl Snapshot {
             recent_changed: util::mtime_nanos(&state_dir.join("recent.json")),
             verdict: None,
             old_dolphins: 0,
+            held: held::read(&config),
         }
     }
 
@@ -124,6 +128,8 @@ impl Snapshot {
         let state = match state {
             "paused" => "paused",
             _ if verdict.synced => "synced",
+            // everything is synced, but files wait for the person's decision: nothing happens until then
+            "synced" if verdict.held > 0 && verdict.headline == pds_core::verdict::HELD_HEADLINE => "paused",
             // the last run went well, but changes wait for the next one
             "synced" => "syncing",
             other => other,
@@ -232,17 +238,20 @@ fn asking_drive(progress: &Progress) -> bool {
     progress.phase == "check" && progress.detail == engine::LOOKING_FOR_CHANGES
 }
 
-fn pair_subtitle(pair: &PairView, running: bool, paused: bool, stopped: bool) -> String {
+/// `held`: how many files of the pair wait for the person's decision.
+fn pair_subtitle(pair: &PairView, running: bool, paused: bool, stopped: bool, held: u64) -> String {
     let state = match pair.status.as_deref() {
-        _ if !pair.enabled => "not synced (turned off)",
-        _ if paused && !running => "syncing paused",
-        Some("synced") => "up to date",
-        Some("syncing") if running => "syncing",
-        Some("syncing") if stopped => "stopped; the next sync goes on from there",
-        Some("syncing") => "interrupted",
-        Some("failed") => "last sync failed",
-        Some("paused") => "syncing paused",
-        _ => "not synced yet",
+        _ if !pair.enabled => "not synced (turned off)".to_string(),
+        _ if paused && !running => "syncing paused".to_string(),
+        Some("synced") if held == 1 => "1 file waits for your decision".to_string(),
+        Some("synced") if held > 1 => format!("{held} files wait for your decision"),
+        Some("synced") => "up to date".to_string(),
+        Some("syncing") if running => "syncing".to_string(),
+        Some("syncing") if stopped => "stopped; the next sync goes on from there".to_string(),
+        Some("syncing") => "interrupted".to_string(),
+        Some("failed") => "last sync failed".to_string(),
+        Some("paused") => "syncing paused".to_string(),
+        _ => "not synced yet".to_string(),
     };
     let last = match pair.last_success {
         Some(secs) => format!("last completed {}", common::local_time(secs)),
@@ -325,6 +334,7 @@ struct Inner {
     pause: gtk::Button,
     problems: gtk::Box,
     problems_text: gtk::Label,
+    held_notice: Rc<held::Notice>,
     dolphin_notice: gtk::Box,
     files: gtk::ListBox,
     files_stack: gtk::Stack,
@@ -432,9 +442,11 @@ impl SyncPage {
             .margin_end(24)
             .css_classes(["pd-activity"])
             .build();
+        let held_notice = held::Notice::new(ctx);
         activity.append(&header);
         activity.append(&progress);
         activity.append(&problems);
+        activity.append(&held_notice.widget);
         activity.append(&dolphin_notice);
         let table = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(true).build();
         table.append(&head);
@@ -455,9 +467,10 @@ impl SyncPage {
         let pairs_group = adw::PreferencesGroup::builder()
             .title("Synced folders")
             .description(
-                "New files are downloaded from Drive and local changes are uploaded. \
-                 Deletions and renames are not carried over, and a file changed only on Drive \
-                 is not pulled over an existing local copy.",
+                "New files are downloaded from Drive and local changes are uploaded. In a folder that syncs both ways, \
+                 what is renamed or moved on one side is renamed or moved on the other, and a file deleted on Drive \
+                 is moved to the trash here if it did not change here. A file deleted only here comes back from Drive, \
+                 and a file changed only on Drive is not pulled over an existing local copy.",
             )
             .header_suffix(&add_button)
             .build();
@@ -487,6 +500,7 @@ impl SyncPage {
             pause,
             problems,
             problems_text,
+            held_notice,
             dolphin_notice,
             files,
             files_stack,
@@ -575,6 +589,14 @@ impl SyncPage {
         self.0.side.clone()
     }
 
+    /// Opens the list of the files that wait for a decision, if any do.
+    pub fn show_held_list(&self) {
+        let held = held::read(&pds_core::config::Config::load());
+        if !held.is_empty() {
+            held::show_list(&self.0.ctx, &held);
+        }
+    }
+
     pub fn attach_tray(&self, tray: Option<TrayHandle>) {
         *self.0.tray.borrow_mut() = tray;
         *self.0.shown.borrow_mut() = None;
@@ -632,6 +654,7 @@ impl SyncPage {
         };
         inner.problems.set_visible(!errors.is_empty());
         inner.problems_text.set_label(&errors.iter().map(|e| e.lines().next().unwrap_or("")).collect::<Vec<_>>().join("\n"));
+        inner.held_notice.show(&snapshot.held);
         inner.dolphin_notice.set_visible(snapshot.old_dolphins > 0);
 
         let old = inner.shown.borrow().clone();
@@ -702,13 +725,16 @@ impl SyncPage {
         }
         let mut rows = Vec::new();
         for pair in &snapshot.pairs {
+            let held = snapshot.held.iter().find(|view| view.pair == pair.id).map_or(0, held::HeldView::files);
             let row = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(&paths::display_path(&pair.local)))
-                .subtitle(glib::markup_escape_text(&pair_subtitle(pair, snapshot.running, snapshot.paused, snapshot.last_stopped())))
+                .subtitle(glib::markup_escape_text(&pair_subtitle(pair, snapshot.running, snapshot.paused, snapshot.last_stopped(), held)))
                 .build();
             let icon = match pair.status.as_deref() {
                 _ if !pair.enabled => "media-playback-pause-symbolic".to_string(),
                 _ if snapshot.paused && !snapshot.running => "emblem-protonsync-paused".to_string(),
+                // (synced, but files wait for the person's decision)
+                Some("synced") if held > 0 => "emblem-protonsync-paused".to_string(),
                 Some("syncing") if !snapshot.running && !snapshot.last_stopped() => "emblem-protonsync-failed".to_string(),
                 Some(status @ ("synced" | "syncing" | "failed" | "paused")) => format!("emblem-protonsync-{status}"),
                 _ => "emblem-protonsync-syncing".to_string(),

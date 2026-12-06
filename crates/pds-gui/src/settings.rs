@@ -6,7 +6,7 @@ use adw::prelude::*;
 use gtk::gio;
 
 use pds_core::cli::{self, CliError};
-use pds_core::config::{INTERVAL_MINUTES_MAX, INTERVAL_MINUTES_MIN};
+use pds_core::config::{INTERVAL_MINUTES_MAX, INTERVAL_MINUTES_MIN, REMOVAL_LIMIT_MAX};
 use pds_core::{paths, systemd};
 
 use crate::common::{self, run_bg, Auth, Ctx};
@@ -90,6 +90,47 @@ pub fn page(ctx: &Rc<Ctx>) -> adw::PreferencesPage {
         });
     }
     page.add(&background);
+
+    // --- renames, moves and deletions
+    let changes = adw::PreferencesGroup::builder()
+        .title("Renames, moves and deletions")
+        .description(
+            "For folders that sync both ways. A file deleted on Proton Drive goes to the trash of this computer, \
+             from where you can put it back, and only if it did not change here. A file deleted only here comes back from Drive.",
+        )
+        .build();
+    let moves_row = adw::SwitchRow::builder()
+        .title("Sync renames, moves and deletions")
+        .subtitle("Off: nothing is ever renamed, moved or removed, and a file that is on one side only is copied to the other.")
+        .active(config.sync_moves_and_deletions)
+        .build();
+    let limit_row = adw::SpinRow::with_range(0.0, REMOVAL_LIMIT_MAX as f64, 10.0);
+    limit_row.set_title("Ask before moving more files than this to the trash");
+    limit_row.set_subtitle("When more were deleted on Drive since the last sync, none is removed until you say so. 0: always ask.");
+    limit_row.set_value(config.removal_limit.min(REMOVAL_LIMIT_MAX) as f64);
+    limit_row.set_sensitive(config.sync_moves_and_deletions);
+    changes.add(&moves_row);
+    changes.add(&limit_row);
+    {
+        let (ctx, limit_row) = (ctx.clone(), limit_row.clone());
+        moves_row.connect_active_notify(move |row| {
+            let on = row.is_active();
+            limit_row.set_sensitive(on);
+            if ctx.config.borrow().sync_moves_and_deletions != on {
+                ctx.update_config(|c| c.sync_moves_and_deletions = on);
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        limit_row.connect_value_notify(move |row| {
+            let limit = row.value() as u32;
+            if ctx.config.borrow().removal_limit != limit {
+                ctx.update_config(|c| c.removal_limit = limit);
+            }
+        });
+    }
+    page.add(&changes);
 
     // --- account and CLI
     let account = adw::PreferencesGroup::builder()

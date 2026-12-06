@@ -9,6 +9,9 @@
 //! * `synced-until`  unix time; files changed after it have not been uploaded yet
 //! * `round-progress` only while a sync round is unfinished: per top-level
 //!   item, what is already in line with Drive (see [`Cover`])
+//! * `held-paths`    only while files wait for the person's decision: what is
+//!   here and no longer on Drive, and neither removed nor uploaded until the
+//!   person says which (one relative path a line)
 //!
 //! The first pair lives directly in the state directory (this is also the
 //! layout of the original Python script); further pairs live in
@@ -18,6 +21,8 @@
 //! everything inside it (failed > syncing > synced). Only the synced folder
 //! itself also reflects the state of the run as a whole. While syncing is
 //! stopped, what is waiting to be uploaded shows `paused` instead of `syncing`.
+//! What waits for the person's decision shows `paused` as well: nothing
+//! happens to it until then.
 //!
 //! Until the first sync has finished, nothing is green unless the round's
 //! progress says that part is done: a top-level item counts once it was
@@ -80,6 +85,9 @@ pub struct Params {
     /// The unfinished round's progress by top-level name (`round-progress`);
     /// `None` when no round is going on (or an older engine wrote the state).
     pub round: Option<BTreeMap<OsString, Cover>>,
+    /// What waits for the person's decision (`held-paths`), relative to the
+    /// synced folder: each path with everything below it.
+    pub held: Vec<PathBuf>,
 }
 
 /// What an unfinished sync round has already brought in line with Drive for
@@ -192,6 +200,27 @@ pub fn format_round(covers: &BTreeMap<OsString, Cover>) -> Vec<u8> {
     out
 }
 
+/// The `held-paths` file: one relative path a line, with `\` and newlines
+/// escaped.
+pub fn format_held<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for path in paths {
+        out.extend_from_slice(&escape_name(path.as_os_str().as_bytes()));
+        out.push(b'\n');
+    }
+    out
+}
+
+/// Reads what [`format_held`] wrote. Only paths that lead to something inside
+/// the synced folder are taken.
+pub fn parse_held(text: &[u8]) -> Vec<PathBuf> {
+    text.split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| PathBuf::from(OsString::from(OsStr::from_bytes(&unescape_name(line)))))
+        .filter(|path| path.components().all(|part| matches!(part, std::path::Component::Normal(_))))
+        .collect()
+}
+
 /// Reads what [`format_round`] wrote; lines it does not understand are skipped.
 pub fn parse_round(text: &[u8]) -> BTreeMap<OsString, Cover> {
     let mut covers: BTreeMap<OsString, Cover> = BTreeMap::new();
@@ -230,12 +259,24 @@ impl Params {
             paused: run == State::Paused,
             synced_until,
             round: None,
+            held: Vec::new(),
         }
     }
 
     pub fn with_round(mut self, round: Option<BTreeMap<OsString, Cover>>) -> Params {
         self.round = round;
         self
+    }
+
+    pub fn with_held(mut self, held: Vec<PathBuf>) -> Params {
+        self.held = held;
+        self
+    }
+
+    /// Whether the item at `rel` (relative to the synced folder) waits for
+    /// the person's decision: itself, or as part of a folder that does.
+    pub fn holds(&self, rel: &Path) -> bool {
+        self.held.iter().any(|held| rel.starts_with(held))
     }
 
     /// State of the run as a whole.
@@ -272,6 +313,10 @@ pub fn item_state(changed: i64, p: &Params, now: i64) -> State {
 /// folder (`None` for the synced folder itself), from the time it last
 /// changed (`max(mtime, ctime)`).
 pub fn entry_state(rel: Option<&Path>, is_dir: bool, changed: i64, p: &Params, now: i64) -> State {
+    // not on Drive, and not going there until the person says so
+    if rel.is_some_and(|rel| p.holds(rel)) {
+        return State::Paused;
+    }
     let covered = || match (&p.round, rel) {
         (Some(round), Some(rel)) => round_covers(round, rel, is_dir, changed),
         _ => false,
@@ -391,7 +436,8 @@ pub fn path_state(root: &Path, path: &Path, p: &Params, now: i64) -> Option<Stat
 
 /// How many files and empty folders below the synced folder `root` are not
 /// green, leaving out the names `skip` says are never synced (they and
-/// everything below them).
+/// everything below them) and what waits for the person's decision (it is
+/// not going to be sent).
 pub fn count_unsynced(root: &Path, p: &Params, now: i64, skip: &dyn Fn(&OsStr) -> bool) -> usize {
     unsynced_by_top(root, p, now, skip).values().sum()
 }
@@ -421,6 +467,10 @@ pub fn unsynced_by_top(root: &Path, p: &Params, now: i64, skip: &dyn Fn(&OsStr) 
                 None => PathBuf::from(&name),
             };
             let top = top.clone().unwrap_or_else(|| name.clone());
+            if p.holds(&child_rel) {
+                counts.entry(top).or_default();
+                continue;
+            }
             if md.file_type().is_dir() {
                 counts.entry(top.clone()).or_default();
                 stack.push((entry.path(), Some(child_rel), Some(top)));
@@ -456,6 +506,9 @@ fn read_trimmed(path: &Path) -> Option<String> {
 /// Name of the file holding an unfinished round's progress.
 pub const ROUND_PROGRESS: &str = "round-progress";
 
+/// Name of the file listing what waits for the person's decision.
+pub const HELD_PATHS: &str = "held-paths";
+
 /// One synced folder from the state files in `dir`.
 pub fn read_root(dir: &Path) -> Option<Root> {
     let root = read_trimmed(&dir.join("root"))?;
@@ -466,7 +519,8 @@ pub fn read_root(dir: &Path) -> Option<Root> {
     let run = State::parse(&read_trimmed(&dir.join("status"))?)?;
     let synced_until = read_trimmed(&dir.join("synced-until")).and_then(|t| t.parse::<f64>().ok()).map(|t| t as i64);
     let round = fs::read(dir.join(ROUND_PROGRESS)).ok().map(|text| parse_round(&text));
-    Some(Root { path: clean(&path), params: Params::new(run, synced_until).with_round(round) })
+    let held = fs::read(dir.join(HELD_PATHS)).map(|text| parse_held(&text)).unwrap_or_default();
+    Some(Root { path: clean(&path), params: Params::new(run, synced_until).with_round(round).with_held(held) })
 }
 
 /// Removes trailing slashes and `.` components; does not touch the file system.
@@ -795,6 +849,58 @@ mod tests {
         let by_top = unsynced_by_top(&root, &before, t, &skip);
         assert_eq!(by_top.get(OsStr::new("a")), Some(&2), "1.txt deep inside and 2.txt");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn what_waits_for_a_decision_is_not_green_and_not_counted() {
+        let root = temp_dir("held");
+        fs::create_dir_all(root.join("a/deep")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("a/deep/gone.txt"), b"x").unwrap();
+        fs::write(root.join("a/deep/there.txt"), b"x").unwrap();
+        fs::write(root.join("b/file.txt"), b"x").unwrap();
+        fs::write(root.join("top.txt"), b"x").unwrap();
+        let t = now();
+        let skip = |_: &OsStr| false;
+
+        // everything is older than the last complete sync, and one file is no longer on Drive
+        let p = params(State::Synced, Some(t + 10)).with_held(vec![PathBuf::from("a/deep/gone.txt")]);
+        assert_eq!(path_state(&root, &root.join("a/deep/gone.txt"), &p, t), Some(State::Paused));
+        assert_eq!(path_state(&root, &root.join("a/deep/there.txt"), &p, t), Some(State::Synced));
+        let scan = scan_tree(&root, &p, t);
+        // the folders it is in show it, the others do not
+        for (dir, state) in [("", State::Paused), ("a", State::Paused), ("a/deep", State::Paused), ("b", State::Synced)] {
+            assert_eq!(scan[&root.join(dir)], state, "{dir}");
+        }
+        let roots = vec![Root { path: root.clone(), params: p.clone() }];
+        assert_eq!(query(&roots, None, &root.join("a/deep/gone.txt"), t), Answer::State(State::Paused));
+        assert_eq!(query(&roots, None, &root.join("top.txt"), t), Answer::State(State::Synced));
+        // it is not waiting to be sent: it does not count as such, changed or not
+        assert_eq!(count_unsynced(&root, &p, t, &skip), 0);
+        let changed = params(State::Synced, Some(t - 10)).with_held(vec![PathBuf::from("a/deep/gone.txt")]);
+        assert_eq!(count_unsynced(&root, &changed, t, &skip), 3);
+        assert_eq!(unsynced_by_top(&root, &changed, t, &skip).get(OsStr::new("a")), Some(&1));
+
+        // a folder that waits stands for everything in it
+        let p = params(State::Synced, Some(t - 10)).with_held(vec![PathBuf::from("a")]);
+        assert_eq!(path_state(&root, &root.join("a/deep/there.txt"), &p, t), Some(State::Paused));
+        assert!(!p.holds(Path::new("ab")) && p.holds(Path::new("a")) && p.holds(Path::new("a/deep")));
+        let by_top = unsynced_by_top(&root, &p, t, &skip);
+        assert_eq!((by_top.get(OsStr::new("a")), by_top.get(OsStr::new("b"))), (Some(&0), Some(&1)));
+
+        // the file the engine writes
+        let state = temp_dir("held-state");
+        fs::write(state.join("root"), format!("{}\n", root.display())).unwrap();
+        fs::write(state.join("status"), "synced\n").unwrap();
+        let odd = Path::new("a/new\nline \\ name.txt");
+        fs::write(state.join(HELD_PATHS), format_held([Path::new("a/deep/gone.txt"), odd])).unwrap();
+        assert_eq!(read_root(&state).unwrap().params.held, [PathBuf::from("a/deep/gone.txt"), odd.to_path_buf()]);
+        // (nothing that leads out of the synced folder, or to all of it)
+        assert_eq!(parse_held(b"../x\n/abs\n\n./y\nok/fine\n"), [PathBuf::from("ok/fine")]);
+        fs::remove_file(state.join(HELD_PATHS)).unwrap();
+        assert!(read_root(&state).unwrap().params.held.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&state).unwrap();
     }
 
     #[test]

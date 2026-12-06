@@ -27,8 +27,14 @@ pub struct Notice {
     pub summary: String,
     pub body: String,
     pub urgency: &'static str,
+    /// The icon and the kind of notice, as the desktop names them.
+    pub icon: &'static str,
+    pub category: &'static str,
     key: String,
 }
+
+const FAILED_ICON: &str = "emblem-protonsync-failed";
+const FAILED_CATEGORY: &str = "transfer.error";
 
 pub fn failure_notice(detail: &str, auth_expired: bool) -> Notice {
     if auth_expired {
@@ -38,6 +44,8 @@ pub fn failure_notice(detail: &str, auth_expired: bool) -> Notice {
             key: format!("auth:{body}"),
             body,
             urgency: "critical",
+            icon: FAILED_ICON,
+            category: FAILED_CATEGORY,
         };
     }
     let first = detail.lines().next().unwrap_or("").trim();
@@ -53,6 +61,25 @@ pub fn failure_notice(detail: &str, auth_expired: bool) -> Notice {
         key: format!("worker:{}", util::truncate(first, 200)),
         body,
         urgency: "normal",
+        icon: FAILED_ICON,
+        category: FAILED_CATEGORY,
+    }
+}
+
+/// What to tell the user when a sync found files that are here and no longer
+/// on Drive, and holds them until the person decides.
+pub fn held_notice(files: u32) -> Notice {
+    let body = match files {
+        1 => "1 file here is no longer on Proton Drive. Open Proton Drive Sync to move it to the trash or keep it.".to_string(),
+        n => format!("{n} files here are no longer on Proton Drive. Open Proton Drive Sync to move them to the trash or keep them."),
+    };
+    Notice {
+        summary: "Proton Drive Sync needs your decision".to_string(),
+        key: format!("held:{files}"),
+        body,
+        urgency: "normal",
+        icon: "dialog-question",
+        category: "transfer",
     }
 }
 
@@ -86,8 +113,8 @@ pub fn send(notice: &Notice) -> bool {
     Command::new("notify-send")
         .arg(format!("--app-name={}", crate::APP_NAME))
         .arg(format!("--urgency={}", notice.urgency))
-        .arg("--icon=emblem-protonsync-failed")
-        .arg("--category=transfer.error")
+        .arg(format!("--icon={}", notice.icon))
+        .arg(format!("--category={}", notice.category))
         .arg(&notice.summary)
         .arg(&notice.body)
         .stdin(Stdio::null())
@@ -122,6 +149,8 @@ mod tests {
         assert_eq!(n.body.chars().count(), 160);
         assert!(n.body.ends_with("..."));
         assert_eq!(failure_notice("", false).body, "Open Proton Drive Sync to see the details.");
+        assert!(held_notice(1).body.starts_with("1 file here is no longer on Proton Drive."));
+        assert!(held_notice(3).body.starts_with("3 files here are no longer on Proton Drive."));
     }
 
     #[test]

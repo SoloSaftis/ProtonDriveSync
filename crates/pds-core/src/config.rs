@@ -20,6 +20,10 @@ pub const INTERVAL_MINUTES_MAX: u32 = 24 * 60;
 /// How many Drive folders are looked at at the same time.
 pub const PARALLEL_CHECKS_DEFAULT: u32 = 8;
 pub const PARALLEL_CHECKS_MAX: u32 = 32;
+/// The most files one sync moves to the trash without asking first.
+pub const REMOVAL_LIMIT_DEFAULT: u32 = 100;
+/// The largest value the settings take for it (0 means: always ask first).
+pub const REMOVAL_LIMIT_MAX: u32 = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -99,6 +103,18 @@ pub struct Config {
     /// How many Drive folders are compared at the same time (each one is a
     /// `proton-drive` process): 1 to 32.
     pub parallel_checks: u32,
+    /// The most local files one sync moves to the trash on its own because
+    /// they were deleted on Drive. When Drive deleted more than that since
+    /// the last sync, none is removed until the person says so.
+    pub removal_limit: u32,
+    /// Sync what was deleted, renamed or moved (folder pairs that sync both
+    /// ways). Off: as before, nothing is ever renamed, moved or removed, and
+    /// a file that is on one side only is copied to the other.
+    pub sync_moves_and_deletions: bool,
+    /// Where files removed by a sync go instead of the desktop's trash (not
+    /// a setting: the tests use it).
+    #[serde(skip)]
+    pub trash_home: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -112,6 +128,9 @@ impl Default for Config {
             pairs: Vec::new(),
             storage_plan_gb: 0,
             parallel_checks: PARALLEL_CHECKS_DEFAULT,
+            removal_limit: REMOVAL_LIMIT_DEFAULT,
+            sync_moves_and_deletions: true,
+            trash_home: None,
         }
     }
 }
@@ -175,6 +194,7 @@ impl Config {
             0 => PARALLEL_CHECKS_DEFAULT,
             n => n.min(PARALLEL_CHECKS_MAX),
         };
+        self.removal_limit = self.removal_limit.min(REMOVAL_LIMIT_MAX);
         if self.download_folder.trim().is_empty() {
             self.download_folder = "~/Downloads".to_string();
         }
@@ -223,6 +243,12 @@ impl Config {
 
     pub fn enabled_pairs(&self) -> impl Iterator<Item = &Pair> {
         self.pairs.iter().filter(|p| p.enabled)
+    }
+
+    /// Whether renames, moves and deletions are synced for `pair`: it syncs
+    /// both ways, and that is not switched off.
+    pub fn follows_changes(&self, pair: &Pair) -> bool {
+        self.sync_moves_and_deletions && pair.direction.downloads() && pair.direction.uploads()
     }
 
     pub fn load_from(path: &Path) -> Config {

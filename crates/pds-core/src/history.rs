@@ -26,6 +26,14 @@ pub struct Entry {
     /// The run was asked to stop (Pause sync, Quit, logging out, an update)
     /// before it finished. Not a failure: the next run goes on from there.
     pub stopped: bool,
+    /// Files fetched from Drive one by one (new there, or gone here).
+    pub fetched: u32,
+    /// Files and folders renamed or moved as the other side has them.
+    pub renamed: u32,
+    /// Local files moved to the trash because they were deleted on Drive.
+    pub removed: u32,
+    /// Files that wait for the person's decision.
+    pub held: u32,
 }
 
 /// What versions before `stopped` recorded as the error of a stopped run.
@@ -36,9 +44,25 @@ impl Entry {
     pub fn summary(&self) -> String {
         let first_error = || self.errors.first().map(|e| util::truncate(e.lines().next().unwrap_or(""), 160));
         if self.ok {
-            match (self.downloaded, self.uploaded) {
-                (0, 0) => "Everything was already up to date".to_string(),
-                (down, up) => format!("{down} Drive item(s) checked for new files, {up} local file(s) uploaded"),
+            let mut parts = Vec::new();
+            if self.downloaded > 0 || (self.uploaded > 0 && self.fetched == 0) {
+                parts.push(format!("{} Drive item(s) checked for new files, {} local file(s) uploaded", self.downloaded, self.uploaded));
+            } else if self.uploaded > 0 {
+                parts.push(format!("{} local file(s) uploaded", self.uploaded));
+            }
+            for (count, what) in [
+                (self.fetched, "file(s) downloaded"),
+                (self.renamed, "renamed or moved"),
+                (self.removed, "moved to the trash (deleted on Drive)"),
+                (self.held, "file(s) wait for your decision"),
+            ] {
+                if count > 0 {
+                    parts.push(format!("{count} {what}"));
+                }
+            }
+            match parts.is_empty() {
+                true => "Everything was already up to date".to_string(),
+                false => parts.join(", "),
             }
         } else if self.stopped {
             match first_error() {

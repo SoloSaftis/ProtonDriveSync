@@ -7,20 +7,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pds_core::cli::Cancel;
-use pds_core::config::Config;
+use pds_core::config::{Config, Pair};
 use pds_core::engine;
+use pds_core::links::{self, Decision, HeldItem};
 use pds_core::{history, paths, systemd, util};
 
 const USAGE: &str = "\
 Usage: proton-drive-sync [COMMAND]
 
 Commands:
-  sync [--pair ID] [--force] [--full]
+  sync [--pair ID] [--force] [--full] [--dry-run]
                                Sync every enabled folder now (the default command).
                                --pair syncs one folder; --force runs even when paused;
                                --full looks through every Drive folder, also those
-                               that seem to hold nothing new.
+                               that seem to hold nothing new (this finds what was
+                               only renamed on Drive at once); --dry-run tells what a
+                               sync would rename, move, remove, fetch and send, and
+                               changes nothing.
   status [--json]              Show the state of each synced folder.
+  changes [--pair ID]          Show the files that are here and no longer on Proton
+                               Drive, and wait for your decision.
+  changes remove [PATH...]     Move them to the trash here at the next sync: all of
+                               them, or only those at the paths given (as listed).
+  changes keep [PATH...]       Keep them: they are uploaded to Drive again.
   pause                        Pause syncing: end the run in progress, skip automatic
                                runs and show the folders as paused (what Pause sync
                                and Quit in the tray do). Also: stop.
@@ -60,19 +69,24 @@ fn stop_on_signals(cancel: &Cancel) {
     });
 }
 
+/// A line of a sync's output. (A sync goes on when nobody reads what it
+/// says any more: a closed pipe never ends it.)
 fn log(msg: &str) {
-    println!("{msg}");
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout().lock(), "{msg}");
 }
 
 fn cmd_sync(args: &[String]) -> Result<ExitCode, String> {
     let mut only: Option<String> = None;
     let mut force = false;
     let mut full = false;
+    let mut dry_run = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--force" => force = true,
             "--full" => full = true,
+            "--dry-run" => dry_run = true,
             "--pair" => only = Some(iter.next().ok_or("--pair needs the id of a synced folder")?.clone()),
             other => return Err(format!("unknown option for sync: {other}")),
         }
@@ -83,6 +97,20 @@ fn cmd_sync(args: &[String]) -> Result<ExitCode, String> {
             let known: Vec<&str> = config.pairs.iter().map(|p| p.id.as_str()).collect();
             return Err(format!("no synced folder with id “{id}” (known: {})", known.join(", ")));
         }
+    }
+    if dry_run {
+        if full {
+            return Err("--dry-run tells what a sync without --full would do: leave one of the two out".into());
+        }
+        let cancel = Cancel::new();
+        stop_on_signals(&cancel);
+        let result = engine::preview(&config, &paths::state_dir(), only.as_deref(), &cancel, &log);
+        return Ok(match result {
+            engine::RunResult::Busy => ExitCode::FAILURE,
+            result if result.stopped() => ExitCode::from(engine::STOPPED_EXIT),
+            result if result.success() => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        });
     }
     // (not under a run in progress: it is using what it knows, and this one will not run)
     if full && !engine::is_running(&paths::state_dir()) {
@@ -154,6 +182,7 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
             "verdict": verdict.headline,
             "verdict_detail": verdict.detail,
             "waiting": verdict.waiting,
+            "held": verdict.held,
             "last_complete_sync": verdict.last_complete,
             "running": running,
             "paused": config.paused,
@@ -169,6 +198,9 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
     // the answer first: are we all synced?
     println!("{} {}", if verdict.synced { "✔" } else { "✘" }, verdict.headline);
     println!("  {}", verdict.detail);
+    if verdict.held > 0 {
+        println!("  See and answer with: proton-drive-sync changes");
+    }
     if let Some(secs) = verdict.last_complete {
         println!("  Last complete sync: {}", local_time(secs));
     }
@@ -213,6 +245,150 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
             println!("  {}", error.lines().next().unwrap_or(""));
         }
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One held item as `changes` lists it.
+fn held_line(pair: &Pair, item: &HeldItem) -> String {
+    let what = if item.dir {
+        format!("folder with {} file(s)", item.files)
+    } else if item.proven {
+        "file".to_string()
+    } else {
+        format!("file, {}, last changed {}", util::format_size(Some(item.size)), local_time(item.mtime / 1_000_000_000))
+    };
+    let why = if item.proven { "deleted on Drive" } else { "not on Drive" };
+    format!("    {}  ({what}; {why})\n      {}", item.path, paths::display_path(&pair.local_path().join(&item.path)))
+}
+
+/// A path given to `changes remove` or `changes keep`, as the held items
+/// are listed: relative to the synced folder. A path of the file itself
+/// (absolute, or from the home folder) inside `pair`'s folder is taken too.
+fn held_path(pair: &Pair, given: &str) -> Option<String> {
+    let trimmed = given.trim_end_matches('/');
+    if given.starts_with('/') || given.starts_with('~') {
+        let full = paths::expand_tilde(trimmed);
+        let rel = full.strip_prefix(pair.local_path()).ok()?;
+        return rel.to_str().filter(|rel| !rel.is_empty()).map(str::to_string);
+    }
+    Some(trimmed.trim_start_matches("./").to_string())
+}
+
+fn cmd_changes(args: &[String]) -> Result<ExitCode, String> {
+    let mut only: Option<String> = None;
+    let mut decision: Option<Decision> = None;
+    let mut given: Vec<String> = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--pair" => only = Some(iter.next().ok_or("--pair needs the id of a synced folder")?.clone()),
+            "remove" if decision.is_none() => decision = Some(Decision::Remove),
+            "keep" if decision.is_none() => decision = Some(Decision::Keep),
+            other if other.starts_with("--") => return Err(format!("unknown option for changes: {other}")),
+            other if decision.is_some() => given.push(other.to_string()),
+            other => return Err(format!("unknown command for changes: {other} (use remove or keep)")),
+        }
+    }
+    let config = Config::try_load()?;
+    if let Some(id) = &only {
+        if !config.pairs.iter().any(|p| &p.id == id) {
+            let known: Vec<&str> = config.pairs.iter().map(|p| p.id.as_str()).collect();
+            return Err(format!("no synced folder with id “{id}” (known: {})", known.join(", ")));
+        }
+    }
+    // (only folders whose renames, moves and deletions are synced have anything to ask)
+    let pairs: Vec<&Pair> =
+        config.enabled_pairs().filter(|pair| config.follows_changes(pair) && only.as_ref().is_none_or(|id| &pair.id == id)).collect();
+    if !config.sync_moves_and_deletions {
+        println!("Syncing renames, moves and deletions is switched off in the settings: nothing is removed, and nothing is asked.");
+    }
+
+    let Some(decision) = decision else {
+        // what waits, and what was answered and waits for the next sync
+        let (mut waiting, mut answered) = (0u64, 0usize);
+        for pair in &pairs {
+            let state = pair.state_dir();
+            let items = links::undecided(&state);
+            let answers = links::answers_waiting(&state);
+            answered += answers.len();
+            if items.is_empty() {
+                continue;
+            }
+            let files: u64 = items.iter().map(|item| item.files.max(1)).sum();
+            waiting += files;
+            println!("{} ↔ {}", paths::display_path(&pair.local_path()), pair.remote);
+            match files {
+                1 => println!("  1 file here is no longer on Proton Drive, and is neither removed nor uploaded until you decide:"),
+                n => println!("  {n} files here are no longer on Proton Drive, and are neither removed nor uploaded until you decide:"),
+            }
+            for item in &items {
+                println!("{}", held_line(pair, item));
+            }
+            if items.iter().any(|item| !item.proven) {
+                println!("  “not on Drive”: the file was here at the last complete sync, and Drive does not have it now. Most likely it was");
+                println!("  deleted on Drive (on the web, or by another device) before this program began to remember deletions.");
+            }
+            if items.iter().any(|item| item.proven) {
+                println!(
+                    "  “deleted on Drive”: more files were deleted on Drive at once than are removed here without asking ({}).",
+                    config.removal_limit
+                );
+            }
+            println!();
+        }
+        if waiting == 0 {
+            println!("Nothing waits for your decision.");
+        } else {
+            println!("To move what is listed to the trash here (the desktop's trash, from where it can be put back):");
+            println!("  proton-drive-sync changes remove");
+            println!("To keep it here and upload it to Proton Drive again:");
+            println!("  proton-drive-sync changes keep");
+            println!("To decide about a part of it only, add the paths as listed above (in quotes if they have spaces).");
+        }
+        if answered > 0 {
+            println!("{answered} answer(s) of yours are carried out by the next sync (start one now with: proton-drive-sync sync).");
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    // the paths given, for each folder pair: every one has to be something that waits
+    let mut chosen: Vec<(&Pair, Vec<String>)> = Vec::new();
+    let mut unknown: Vec<&String> = Vec::new();
+    for pair in &pairs {
+        chosen.push((pair, Vec::new()));
+    }
+    for path in &given {
+        let mut found = false;
+        for (pair, paths) in &mut chosen {
+            let Some(rel) = held_path(pair, path) else { continue };
+            if links::undecided(&pair.state_dir()).iter().any(|item| item.path == rel) {
+                paths.push(rel);
+                found = true;
+            }
+        }
+        if !found {
+            unknown.push(path);
+        }
+    }
+    if !unknown.is_empty() {
+        let list: Vec<String> = unknown.iter().map(|path| format!("“{path}”")).collect();
+        return Err(format!("not waiting for a decision: {} (see: proton-drive-sync changes). Nothing was decided.", list.join(", ")));
+    }
+    let mut count = 0;
+    for (pair, paths) in &chosen {
+        if given.is_empty() || !paths.is_empty() {
+            count += links::decide(&pair.state_dir(), decision, paths).map_err(|e| format!("could not note the decision: {e}"))?;
+        }
+    }
+    if count == 0 {
+        println!("Nothing waits for your decision.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    match decision {
+        Decision::Remove => println!("{count} item(s) are moved to the trash here by the next sync, each only if it did not change since."),
+        Decision::Keep => println!("{count} item(s) stay here, and the next sync uploads them to Proton Drive again."),
+    }
+    println!("The next sync does it; start one now with: proton-drive-sync sync");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -312,14 +488,24 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (command, rest) = match args.split_first() {
         // sync's options without a command belong to `sync`
-        Some((first, _)) if first == "--force" || first == "--pair" || first == "--full" => ("sync", &args[..]),
+        Some((first, _)) if first == "--force" || first == "--pair" || first == "--full" || first == "--dry-run" => ("sync", &args[..]),
         Some((first, rest)) => (first.as_str(), rest),
         None => ("sync", &args[..]),
     };
+    // A report that is piped into `head` or `grep -q` ends quietly when its
+    // reader has enough, like other programs do. (Not the commands that sync
+    // or change something: those go on, whoever listens.)
+    if matches!(command, "status" | "changes" | "help" | "--help" | "-h" | "version" | "--version" | "-V") {
+        // SAFETY: only sets a signal's action back to the system's default, before any thread is started.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     let result = match command {
         "sync" => cmd_sync(rest),
         "mark-result" | "--mark-result" => Ok(cmd_mark_result()),
         "status" => cmd_status(rest),
+        "changes" => cmd_changes(rest),
         "stop" | "pause" => cmd_stop(),
         "start" | "resume" => cmd_start(),
         "handover" => cmd_handover(),

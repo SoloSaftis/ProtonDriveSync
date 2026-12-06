@@ -117,6 +117,24 @@ pub fn is_transient(text: &str) -> bool {
     !is_auth_failure(text) && TRANSIENT_RE.is_match(text)
 }
 
+static MISSING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\W*(item|node|file or folder) not found\b|code[=:\s]*2501").unwrap());
+
+/// The CLI says, in its own words for exactly that, that the item asked for
+/// is not on Drive. Stricter than [`is_not_found`], which also takes other
+/// errors that mention something missing: this one decides whether a local
+/// copy is removed, so a sign-in problem, a network hiccup or any other
+/// wording never counts.
+pub fn is_missing_node(text: &str) -> bool {
+    !is_auth_failure(text) && !is_transient(text) && MISSING_RE.is_match(text)
+}
+
+/// The CLI refused a rename, a move or a new folder because an item of that
+/// name is already there.
+pub fn is_name_taken(text: &str) -> bool {
+    text.to_lowercase().contains("already exists")
+}
+
 /// How often a command that found the CLI's database busy is run again, and
 /// the wait before the first retry (it grows with each one).
 const BUSY_RETRIES: u32 = 6;
@@ -272,6 +290,70 @@ pub fn node_type(node: &Value) -> &str {
 /// The node's id on Drive.
 pub fn node_uid(node: &Value) -> Option<&str> {
     node.get("uid").and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// The id of the folder a node lies in (none for the top folder).
+pub fn node_parent(node: &Value) -> Option<&str> {
+    node.get("parentUid").and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// True if the node is in Drive's trash.
+pub fn node_trashed(node: &Value) -> bool {
+    node.get("trashTime").is_some_and(|time| !time.is_null())
+}
+
+/// The bytes a node takes on Drive, as a folder's [`Totals`] count them.
+pub fn node_storage(node: &Value) -> u64 {
+    node.get("totalStorageSize").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// A short fingerprint of a file's current version on Drive: another one
+/// whenever a new version was put there, the same after a rename or a move.
+/// `0` if the node does not tell.
+pub fn node_version(node: &Value) -> u64 {
+    use sha1::{Digest, Sha1};
+    let Some(revision) = node.get("activeRevision") else { return 0 };
+    let text = match revision.get("uid").and_then(Value::as_str).filter(|uid| !uid.is_empty()) {
+        Some(uid) => uid.to_string(),
+        None => {
+            let (size, sha1) = node_claimed(node);
+            let made = revision.get("creationTime").and_then(Value::as_str).unwrap_or_default();
+            if size.is_none() && sha1.is_none() && made.is_empty() {
+                return 0;
+            }
+            format!("{size:?} {sha1:?} {made}")
+        }
+    };
+    let digest = Sha1::digest(text.as_bytes());
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(first).max(1)
+}
+
+/// What the CLI answers for each item of a `move` or a `trash`:
+/// `[{"uid": …, "ok": true}]`, or `"ok": false` with the reason. Its exit
+/// status is 0 either way.
+fn item_result(value: Value) -> CliResult<()> {
+    let Value::Array(items) = &value else {
+        return Err(CliError::BadOutput(crate::util::truncate(&value.to_string(), 200)));
+    };
+    if items.is_empty() {
+        return Err(CliError::BadOutput("no result for the item".to_string()));
+    }
+    for item in items {
+        if item.get("ok").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let error = item.get("error").cloned().unwrap_or(Value::Null);
+        let taken = error.get("existingNodeUid").is_some() || error.get("code").and_then(Value::as_u64) == Some(2500);
+        return Err(CliError::Failed(if taken {
+            "An item with that name already exists in the destination folder".to_string()
+        } else {
+            let said = error.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| error.to_string());
+            format!("Drive refused it: {}", crate::util::truncate(&said, 200))
+        }));
+    }
+    Ok(())
 }
 
 /// The path that reaches a node of "My files" by its id, however deep it
@@ -710,8 +792,23 @@ impl Cli {
         self.run_text(&["filesystem", "create-folder", parent, name]).map(drop)
     }
 
+    /// Creates a folder and returns its node, which tells its id.
+    pub fn make_folder(&self, parent: &str, name: &str) -> CliResult<Value> {
+        match self.run_json(&["filesystem", "create-folder", parent, name])? {
+            value @ Value::Object(_) => Ok(value),
+            other => Err(CliError::BadOutput(crate::util::truncate(&other.to_string(), 200))),
+        }
+    }
+
     pub fn rename(&self, path: &str, new_name: &str) -> CliResult<()> {
         self.run_text(&["filesystem", "rename", path, new_name]).map(drop)
+    }
+
+    /// Moves one item into the folder `parent`; it keeps its name. Fails
+    /// when Drive refuses, as when an item of that name is there already
+    /// (see [`is_name_taken`]).
+    pub fn move_to(&self, path: &str, parent: &str) -> CliResult<()> {
+        item_result(self.run_json(&["filesystem", "move", path, parent])?)
     }
 
     pub fn trash(&self, path: &str) -> CliResult<()> {
@@ -1065,6 +1162,55 @@ mod tests {
         let busy = "Error: SQLiteError: database is locked (code SQLITE_BUSY)";
         assert!(is_transient(busy) && is_busy(busy));
         assert!(!is_busy("Invalid name"));
+        // only the CLI's own words for "this item does not exist" say that an item is gone
+        for gone in ["Item not found", "Node not found: b.txt", "File or folder not found", "Error:\n  Item not found"] {
+            assert!(is_missing_node(gone), "{gone}");
+        }
+        for other in [
+            "Trashed node not found",
+            "Error: You need to login first",
+            "getaddrinfo ENOTFOUND drive-api.proton.me",
+            "Host not found, please retry",
+            "Item not found (HTTP 503)",
+            "Command not found: filesystem info",
+            "",
+        ] {
+            assert!(!is_missing_node(other), "{other}");
+        }
+        assert!(is_name_taken("A file or folder with that name already exists") && !is_name_taken("Invalid name"));
+    }
+
+    #[test]
+    fn what_a_node_tells() {
+        let file = serde_json::json!({
+            "uid": "vol~a", "parentUid": "vol~p", "totalStorageSize": 90, "type": "file",
+            "activeRevision": {"uid": "vol~a~rev1", "claimedSize": 6}
+        });
+        assert_eq!((node_parent(&file), node_trashed(&file), node_storage(&file)), (Some("vol~p"), false, 90));
+        let mut newer = file.clone();
+        newer["activeRevision"]["uid"] = "vol~a~rev2".into();
+        let mut renamed = file.clone();
+        renamed["name"] = "other".into();
+        assert!(node_version(&file) != 0 && node_version(&file) == node_version(&renamed));
+        assert_ne!(node_version(&file), node_version(&newer));
+        // without a version id: what is claimed about the version
+        let old = serde_json::json!({"type": "file", "activeRevision": {"claimedSize": 6, "creationTime": "2026-01-01T00:00:00.000Z"}});
+        let mut other = old.clone();
+        other["activeRevision"]["claimedSize"] = 7.into();
+        assert!(node_version(&old) != 0 && node_version(&old) != node_version(&other));
+        assert_eq!(node_version(&serde_json::json!({"type": "folder"})), 0);
+        assert_eq!(node_version(&serde_json::json!({"type": "file", "activeRevision": {}})), 0);
+        let trashed = serde_json::json!({"uid": "vol~a", "trashTime": "2026-12-06T01:16:55.000Z"});
+        assert!(node_trashed(&trashed) && node_parent(&trashed).is_none());
+        assert!(!node_trashed(&serde_json::json!({"trashTime": null})));
+        // what a move or a trash answers
+        assert_eq!(item_result(serde_json::json!([{"uid": "a", "ok": true}])), Ok(()));
+        let taken = item_result(serde_json::json!([{"uid": "a", "ok": false, "error": {"code": 2500, "existingNodeUid": "b"}}]));
+        assert!(matches!(&taken, Err(CliError::Failed(text)) if is_name_taken(text)), "{taken:?}");
+        let refused = item_result(serde_json::json!([{"uid": "a", "ok": false, "error": {"message": "no permission"}}]));
+        assert!(matches!(&refused, Err(CliError::Failed(text)) if text.contains("no permission") && !is_name_taken(text)), "{refused:?}");
+        assert!(matches!(item_result(serde_json::json!([])), Err(CliError::BadOutput(_))));
+        assert!(matches!(item_result(Value::Null), Err(CliError::BadOutput(_))));
     }
 
     #[test]
@@ -1200,9 +1346,16 @@ exit 0"#,
   "filesystem list /bad -j") echo 'not json' ;;
   "filesystem info /gone -j") echo "Node not found" >&2; exit 1 ;;
   "filesystem trash /x") exit 0 ;;
+  "filesystem move /x /full -j") echo '[{"uid":"u","ok":false,"error":{"code":2500,"existingNodeUid":"v"}}]' ;;
+  "filesystem move /x /dir -j") echo '[{"uid":"u","ok":true}]' ;;
+  "filesystem create-folder /dir new -j") echo '{"uid":"n","type":"folder"}' ;;
   *) echo "You need to login first" >&2; exit 1 ;;
 esac"#,
         );
+        assert_eq!(cli.move_to("/x", "/dir"), Ok(()));
+        assert!(matches!(cli.move_to("/x", "/full"), Err(CliError::Failed(text)) if is_name_taken(&text)));
+        assert_eq!(cli.move_to("/y", "/dir"), Err(CliError::NotLoggedIn));
+        assert_eq!(cli.make_folder("/dir", "new").ok().as_ref().and_then(node_uid), Some("n"));
         assert_eq!(cli.list("/my-files").unwrap().len(), 1);
         assert!(cli.list("/empty").unwrap().is_empty());
         assert!(matches!(cli.list("/bad"), Err(CliError::BadOutput(_))));

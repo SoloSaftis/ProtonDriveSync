@@ -13,9 +13,16 @@
 //!    missing or different is sent, because Drive does not know the SHA-1 of
 //!    files uploaded long ago and the CLI would send all of those again.
 //!
-//! Not handled (the official CLI cannot do it): deletions and renames are not
-//! propagated, and a file edited only on Drive is not pulled over an existing
-//! local copy.
+//! Once a folder pair that syncs both ways has synced completely, another
+//! pass takes the place of the download pass (see [`changes`]): it remembers
+//! which local file is which item on Drive, and so it also syncs renames and
+//! moves (both ways) and what was deleted on Drive (the local copy goes to
+//! the desktop's trash). A pair that syncs one way only keeps the two passes
+//! above.
+//!
+//! Not handled: a file edited only on Drive is not pulled over an existing
+//! local copy (the official CLI cannot do it), and a file deleted here is
+//! not deleted on Drive (it is fetched again).
 //!
 //! Safety: an interrupted download leaves truncated files under their final
 //! names. Uploading those would overwrite good remote copies. So a marker file
@@ -75,7 +82,9 @@ use crate::cli::{self, Cancel, Cli, CliError, CliResult, Totals, TransferProgres
 use crate::config::{Config, Pair};
 use crate::status::{format_round, skipped_name, Cover, State, ROOT_KEY, ROUND_PROGRESS};
 use crate::util::{self, now_secs};
-use crate::{desktop, history, notify, paths, recent};
+use crate::{desktop, history, links, notify, paths, recent};
+
+mod changes;
 
 /// Seconds between marker touches while downloading.
 const HEARTBEAT: Duration = Duration::from_secs(20);
@@ -127,6 +136,19 @@ pub struct PairOutcome {
     pub auth_expired: bool,
     /// Asked to stop before it finished (not an error).
     pub stopped: bool,
+    /// Files fetched from Drive one by one: new there, or gone here (a pair
+    /// whose items are remembered, see [`changes`]).
+    pub fetched: u32,
+    /// Files and folders renamed or moved, here or on Drive, as the other
+    /// side has them.
+    pub renamed: u32,
+    /// Local files moved to the trash because they were deleted on Drive.
+    pub removed: u32,
+    /// Files that wait for the person's decision: neither removed nor
+    /// uploaded until then.
+    pub held: u32,
+    /// How many of those this run found.
+    pub held_new: u32,
 }
 
 /// Exit status of `proton-drive-sync sync` when it was asked to stop before
@@ -176,6 +198,15 @@ pub struct Engine<'a> {
     pub integrate: bool,
     /// How many `proton-drive` processes look at Drive folders at once.
     pub parallel: usize,
+    /// The most local files one sync moves to the trash on its own (see
+    /// [`Config::removal_limit`]).
+    pub removal_limit: u64,
+    /// Sync deletions, renames and moves ([`Config::sync_moves_and_deletions`]).
+    pub moves: bool,
+    /// Where removed files go instead of the desktop's trash (the tests).
+    pub trash_home: Option<PathBuf>,
+    /// Tell what a sync would change, and change nothing (see [`preview`]).
+    pub dry_run: bool,
     pub log: &'a (dyn Fn(&str) + Sync),
 }
 
@@ -626,7 +657,11 @@ impl Seen {
 
 /// Makes the next run walk through every Drive folder of the pair again.
 pub fn forget_seen(state_dir: &Path, pair_id: &str) {
-    let _ = fs::remove_file(pair_state_dir(state_dir, pair_id).join(SEEN_FILE));
+    let pair_state = pair_state_dir(state_dir, pair_id);
+    let _ = fs::remove_file(pair_state.join(SEEN_FILE));
+    if pair_state.join(links::LINKS_FILE).exists() {
+        links::ask_full_look(&pair_state);
+    }
 }
 
 /// A short, lasting fingerprint of a path relative to the local folder.
@@ -1077,6 +1112,8 @@ struct PairRun<'a> {
     /// The top-level folders in which this run found files the person made
     /// while they were downloaded.
     own_found: BTreeSet<String>,
+    /// What the pass for renames, moves and deletions keeps for the run.
+    changes: changes::Changes,
 }
 
 /// What one upload sent below a top-level item.
@@ -1210,6 +1247,9 @@ impl PairRun<'_> {
 
     fn publish_progress(&mut self, phase: &str, item: &str, detail: String, percent: Option<f64>) {
         self.last_progress = Some(Instant::now());
+        if self.engine.dry_run {
+            return; // (nothing is written)
+        }
         let progress = Progress {
             pair: self.id.clone(),
             phase: phase.to_string(),
@@ -1967,8 +2007,13 @@ impl PairRun<'_> {
             let at = Self::changed_at(md);
             let top = self.top_of(path);
             let top = top.as_deref().unwrap_or_default();
-            if self.round.came_from_drive(&self.before, top, path.strip_prefix(&self.local).unwrap_or(path), at) {
+            let rel = path.strip_prefix(&self.local).unwrap_or(path);
+            if self.round.came_from_drive(&self.before, top, rel, at) {
                 return false; // written by this round's download of it
+            }
+            // (where the items are remembered one by one, that tells what is on Drive)
+            if let Some(send) = self.link_says(rel, md) {
+                return send;
             }
             let uploaded = self.round.uploaded.get(top).copied().map(i128::from);
             match stamp.max(uploaded) {
@@ -2072,7 +2117,7 @@ impl PairRun<'_> {
         let staging = self.state.join("staging");
         let _ = fs::remove_file(self.state.join("last-upload.log"));
         // the Drive folders that are in step: what an upload adds to one is counted
-        let in_step = self.direction.downloads().then(|| self.load_seen());
+        let in_step = (self.direction.downloads() && !self.linked()).then(|| self.load_seen());
         let mut clean = true;
         for (top, (files, dirs)) in by_top {
             if self.engine.cancel.is_cancelled() {
@@ -2092,6 +2137,7 @@ impl PairRun<'_> {
                 continue;
             }
             let _ = fs::remove_dir_all(&staging);
+            self.note_sending(&files);
             let result = match self.stage(&staging, &files, &dirs) {
                 Ok(staged) => {
                     let below = staged_below(&staging, &top);
@@ -2110,6 +2156,7 @@ impl PairRun<'_> {
                 (true, sent) => {
                     self.outcome.uploaded += files.len() as u32;
                     self.sent.insert(top, sent);
+                    self.linked_sent(&files, &dirs);
                 }
                 (false, _) => clean = false,
             }
@@ -2486,7 +2533,21 @@ impl PairRun<'_> {
         if self.direction.uploads() && !self.stamp().exists() {
             self.check_pass()?;
         }
-        let clean = if self.direction.downloads() { self.download_pass()? } else { self.resolve_marker()? };
+        // A pair that syncs both ways and has synced completely: renames,
+        // moves and deletions are synced as well (see `changes`).
+        let follows = self.engine.moves && self.direction.downloads() && self.direction.uploads();
+        if !follows {
+            self.forget_linked();
+        }
+        let linked = match follows && self.stamp().exists() {
+            true => self.linked_pass()?,
+            false => None,
+        };
+        let clean = match linked {
+            Some(clean) => clean,
+            None if self.direction.downloads() => self.download_pass()?,
+            None => self.resolve_marker()?,
+        };
         if !clean {
             return Ok(false);
         }
@@ -2510,7 +2571,11 @@ impl PairRun<'_> {
         }
         let stamp = util::mtime_nanos(&self.stamp());
         let clean = self.upload_pass(stamp)?;
-        if self.direction.downloads() && !self.outcome.auth_expired {
+        if self.linked() {
+            if !self.outcome.auth_expired {
+                self.linked_after_upload()?;
+            }
+        } else if self.direction.downloads() && !self.outcome.auth_expired {
             self.remember_in_step(clean);
         }
         Ok(clean)
@@ -2562,6 +2627,7 @@ impl PairRun<'_> {
                 false
             }
         };
+        self.count_changes();
         // Asked to stop: not a failure. The folder stays "syncing" (what is
         // not on Drive yet shows as waiting) until the next run goes on, or
         // "paused" when syncing was paused (`stop_runs` marks it).
@@ -2593,11 +2659,18 @@ impl PairRun<'_> {
     }
 }
 
-const STATE_FILES: [&str; 12] = [
+const STATE_FILES: [&str; 19] = [
     ROUND_FILE,
     ROUND_PROGRESS,
     SEEN_FILE,
     BEFORE_FILE,
+    links::LINKS_FILE,
+    links::HELD_FILE,
+    crate::status::HELD_PATHS,
+    links::DECISION_FILE,
+    links::FULL_LOOK_FILE,
+    changes::FETCHING_FILE,
+    changes::NO_IDS_FILE,
     "root",
     "remote",
     "status",
@@ -2684,8 +2757,7 @@ fn retry<T>(cancel: &Cancel, mut call: impl FnMut() -> CliResult<T>) -> CliResul
 }
 
 impl Engine<'_> {
-    /// Syncs one folder pair. The caller holds the run lock.
-    pub fn run_pair(&self, pair: &Pair) -> PairOutcome {
+    fn pair_run(&self, pair: &Pair) -> PairRun<'_> {
         let mut excludes = Vec::new();
         for text in &pair.exclude {
             match glob::Pattern::new(text) {
@@ -2693,7 +2765,6 @@ impl Engine<'_> {
                 Err(e) => (self.log)(&format!("ignoring exclude pattern “{text}”: {e}")),
             }
         }
-        (self.log)(&format!("syncing {} with {}", pair.local_path().display(), pair.remote));
         PairRun {
             engine: self,
             id: pair.id.clone(),
@@ -2712,8 +2783,14 @@ impl Engine<'_> {
             sent: BTreeMap::new(),
             before: Before::new(),
             own_found: BTreeSet::new(),
+            changes: changes::Changes::default(),
         }
-        .run()
+    }
+
+    /// Syncs one folder pair. The caller holds the run lock.
+    pub fn run_pair(&self, pair: &Pair) -> PairOutcome {
+        (self.log)(&format!("syncing {} with {}", pair.local_path().display(), pair.remote));
+        self.pair_run(pair).run()
     }
 }
 
@@ -2774,7 +2851,18 @@ pub fn run(
         (_, Err(err)) => fail_all(err.to_string()),
         (Ok(()), Ok(cli)) => {
             let parallel = config.parallel_checks.clamp(1, crate::config::PARALLEL_CHECKS_MAX) as usize;
-            let engine = Engine { cli: &cli, cancel, state_dir: state_dir.to_path_buf(), integrate, parallel, log };
+            let engine = Engine {
+                cli: &cli,
+                cancel,
+                state_dir: state_dir.to_path_buf(),
+                integrate,
+                parallel,
+                removal_limit: u64::from(config.removal_limit),
+                moves: config.sync_moves_and_deletions,
+                trash_home: config.trash_home.clone(),
+                dry_run: false,
+                log,
+            };
             let mut outcomes = Vec::new();
             for pair in &pairs {
                 let outcome = engine.run_pair(pair);
@@ -2802,12 +2890,75 @@ pub fn run(
             uploaded: outcomes.iter().map(|o| o.uploaded).sum(),
             errors: errors.clone(),
             stopped: outcomes.iter().any(|o| o.stopped),
+            fetched: outcomes.iter().map(|o| o.fetched).sum(),
+            renamed: outcomes.iter().map(|o| o.renamed).sum(),
+            removed: outcomes.iter().map(|o| o.removed).sum(),
+            held: outcomes.iter().map(|o| o.held).sum(),
         },
     );
     if ok {
         notify::clear(state_dir);
     } else if config.notifications && integrate && !cancel.is_cancelled() {
         notify::notify_failure(state_dir, &errors.join("\n"), outcomes.iter().any(|o| o.auth_expired));
+    }
+    // files that wait for a decision are said once, when they are found
+    let held_new: u32 = outcomes.iter().map(|o| o.held_new).sum();
+    if held_new > 0 && config.notifications && integrate {
+        notify::send(&notify::held_notice(held_new));
+    }
+    RunResult::Done(outcomes)
+}
+
+/// Tells, in the log, what a sync of the folder pairs whose items are
+/// remembered (see [`changes`]) would rename, move, remove, fetch and send
+/// now, and changes nothing: neither here, nor on Drive, nor in what is
+/// remembered. Looks at Drive like a sync does, so it takes as long, and it
+/// waits for no running sync: `Busy` if there is one.
+pub fn preview(config: &Config, state_dir: &Path, only: Option<&str>, cancel: &Cancel, log: &(dyn Fn(&str) + Sync)) -> RunResult {
+    let _lock = match RunLock::acquire(state_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            log("a sync is running: try again when it is done");
+            return RunResult::Busy;
+        }
+        Err(e) => {
+            let msg = format!("cannot lock {}: {e}", state_dir.display());
+            log(&msg);
+            return RunResult::Done(vec![PairOutcome { id: "lock".into(), errors: vec![msg], ..Default::default() }]);
+        }
+    };
+    let failed = |msg: String| {
+        log(&msg);
+        RunResult::Done(vec![PairOutcome { id: "preview".into(), errors: vec![msg], ..Default::default() }])
+    };
+    if let Err(msg) = config.check_pairs() {
+        return failed(msg);
+    }
+    let cli = match Cli::find(&config.cli_path) {
+        Ok(cli) => cli,
+        Err(err) => return failed(err.to_string()),
+    };
+    let engine = Engine {
+        cli: &cli,
+        cancel,
+        state_dir: state_dir.to_path_buf(),
+        integrate: false,
+        parallel: config.parallel_checks.clamp(1, crate::config::PARALLEL_CHECKS_MAX) as usize,
+        removal_limit: u64::from(config.removal_limit),
+        moves: config.sync_moves_and_deletions,
+        trash_home: config.trash_home.clone(),
+        dry_run: true,
+        log,
+    };
+    let mut outcomes = Vec::new();
+    for pair in config.enabled_pairs().filter(|p| only.is_none_or(|id| p.id == id)) {
+        log(&format!("what a sync of {} with {} would do:", pair.local_path().display(), pair.remote));
+        let outcome = engine.pair_run(pair).preview();
+        let stop = cancel.is_cancelled() || outcome.auth_expired;
+        outcomes.push(outcome);
+        if stop {
+            break;
+        }
     }
     RunResult::Done(outcomes)
 }

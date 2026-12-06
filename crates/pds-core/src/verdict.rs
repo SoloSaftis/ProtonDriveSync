@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{Config, Pair};
 use crate::engine::{self, Round};
+use crate::links;
 use crate::status::{self, State};
 use crate::util;
 
@@ -22,10 +23,18 @@ pub struct Verdict {
     pub detail: String,
     /// Files and empty folders here that are not on Drive yet.
     pub waiting: usize,
+    /// Files here that are no longer on Drive and wait for the person's
+    /// decision: moved to the trash, or kept and sent again. (Asked on the
+    /// Activity page of the window, and by `proton-drive-sync changes`.)
+    pub held: u64,
     /// When the synced folders were last all checked with Drive (the oldest
     /// of their last completed syncs).
     pub last_complete: Option<i64>,
 }
+
+/// The headline while everything is synced but files wait for the person's
+/// decision.
+pub const HELD_HEADLINE: &str = "Your decision is needed";
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
@@ -117,6 +126,7 @@ pub fn check(config: &Config, state_dir: &Path, now: i64) -> Verdict {
     }
     let running = engine::is_running(state_dir);
     let (mut waiting, mut failed, mut never) = (0usize, false, 0usize);
+    let mut held = 0u64;
     let mut first = FirstSync::default();
     let mut last_complete = Some(i64::MAX);
     for pair in &pairs {
@@ -124,6 +134,9 @@ pub fn check(config: &Config, state_dir: &Path, now: i64) -> Verdict {
         let root = status::read_root(&state).filter(|r| r.path == clean(&pair.local_path()));
         let completed = util::mtime_secs(&state.join("last-success"));
         last_complete = last_complete.zip(completed).map(|(a, b)| a.min(b));
+        if config.follows_changes(pair) {
+            held += links::undecided(&state).iter().map(|item| item.files.max(1)).sum::<u64>();
+        }
         let Some(root) = root else {
             never += 1; // never run, or the folder was changed since
             first.unknown = true;
@@ -172,7 +185,22 @@ pub fn check(config: &Config, state_dir: &Path, now: i64) -> Verdict {
         };
         (true, "Everything is synced", format!("All files here are on Proton Drive.{now_doing}"))
     };
-    Verdict { synced, headline: headline.into(), detail, waiting, last_complete }
+    // What is here and no longer on Drive, and waits for the person's word.
+    let (synced, headline, detail) = match held {
+        0 => (synced, headline.to_string(), detail),
+        _ => {
+            let ask = match held {
+                1 => "1 file here is no longer on Proton Drive and waits for your decision: move it to the trash, or keep it and upload it again.".to_string(),
+                n => format!("{n} files here are no longer on Proton Drive and wait for your decision: move them to the trash, or keep them and upload them again."),
+            };
+            if synced {
+                (false, HELD_HEADLINE.to_string(), format!("{ask} Everything else is synced."))
+            } else {
+                (false, headline.to_string(), format!("{detail} Also: {ask}"))
+            }
+        }
+    };
+    Verdict { synced, headline, detail, waiting, held, last_complete }
 }
 
 #[cfg(test)]
@@ -293,6 +321,43 @@ mod tests {
         fs::write(state.join("status"), "failed\n").unwrap();
         let v = check(&config, &state, now);
         assert!(!v.synced && v.detail.contains("may be missing"), "{v:?}");
+
+        // synced, but a file here is no longer on Drive and waits for the person's word
+        fs::write(state.join("status"), "synced\n").unwrap();
+        let item = links::HeldItem { path: "Docs/a.txt".into(), files: 1, ..links::HeldItem::default() };
+        links::Held { items: vec![item.clone()], found: now }.save(&state).unwrap();
+        let v = check(&config, &state, now);
+        assert_eq!((v.synced, v.headline.as_str(), v.held, v.waiting), (false, HELD_HEADLINE, 1, 0));
+        assert_eq!(
+            v.detail,
+            "1 file here is no longer on Proton Drive and waits for your decision: move it to the trash, or keep it and upload it again. Everything else is synced."
+        );
+        // (nothing is asked for a folder whose renames, moves and deletions are not synced)
+        config.sync_moves_and_deletions = false;
+        assert_eq!(check(&config, &state, now).held, 0);
+        config.sync_moves_and_deletions = true;
+        // ... changed or not, it does not count as waiting to be sent
+        fs::write(state.join("synced-until"), format!("{}\n", now - 5)).unwrap();
+        assert_eq!(check(&config, &state, now).waiting, 0);
+        fs::write(state.join("synced-until"), format!("{}\n", now + 5)).unwrap();
+        // once answered, it is the next sync's to carry out
+        assert_eq!(links::decide(&state, links::Decision::Remove, &[]).unwrap(), 1);
+        let v = check(&config, &state, now);
+        assert!(v.synced && v.held == 0, "{v:?}");
+        fs::remove_file(state.join(links::DECISION_FILE)).unwrap();
+        // several, while other files wait to be sent
+        let folder = links::HeldItem { path: "Old".into(), dir: true, files: 4, proven: true, ..links::HeldItem::default() };
+        links::Held { items: vec![item, folder], found: now }.save(&state).unwrap();
+        fs::write(local.join("new.txt"), "new").unwrap();
+        fs::write(state.join("synced-until"), format!("{}\n", now - 5)).unwrap();
+        let v = check(&config, &state, now);
+        assert_eq!((v.synced, v.headline.as_str(), v.held, v.waiting), (false, "Not synced", 5, 1));
+        assert!(v.detail.ends_with("Also: 5 files here are no longer on Proton Drive and wait for your decision: move them to the trash, or keep them and upload them again."), "{}", v.detail);
+        links::Held::default().save(&state).unwrap();
+        assert!(!state.join(status::HELD_PATHS).exists());
+        fs::remove_file(local.join("new.txt")).unwrap();
+        fs::write(state.join("synced-until"), format!("{}\n", now + 5)).unwrap();
+        assert!(check(&config, &state, now).synced);
 
         config.pairs[0].enabled = false;
         assert_eq!(check(&config, &state, now).headline, "No folder is synced");

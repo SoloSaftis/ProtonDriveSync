@@ -83,6 +83,33 @@ pub fn touch(path: &Path) -> io::Result<()> {
     touch_at(path, now_secs())
 }
 
+/// Renames `from` to `to` unless something is at `to` already (the error is
+/// then `AlreadyExists`): in one step where the system can (`renameat2`), so
+/// that nothing a person put there meanwhile is ever replaced.
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = |path: &Path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path contains a NUL byte"))
+    };
+    let (from_c, to_c) = (c_path(from)?, c_path(to)?);
+    // SAFETY: both arguments are valid C strings that outlive the call.
+    let done = unsafe { libc::renameat2(libc::AT_FDCWD, from_c.as_ptr(), libc::AT_FDCWD, to_c.as_ptr(), libc::RENAME_NOREPLACE) };
+    if done == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        // a file system that cannot do it in one step: look, then rename
+        Some(libc::ENOSYS) | Some(libc::EINVAL) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            fs::rename(from, to)
+        }
+        _ => Err(err),
+    }
+}
+
 pub fn read_trimmed(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     let text = text.trim();

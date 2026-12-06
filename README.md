@@ -28,6 +28,11 @@ out like Proton Drive's Windows and macOS apps.
   click **Sync now**. New files on Drive come down, new and changed files on
   this computer go up. Pause and resume at any time; a long first sync picks
   up where it stopped.
+- **Follows renames, moves and deletions.** Rename or move a file or folder
+  on Drive or on this computer, and the other side follows. Delete a file on
+  Drive, and the copy on this computer goes to its trash, where you can get
+  it back. Nothing is removed that changed here, and when the app cannot be
+  sure, it asks you first.
 - **Answers "is everything synced?" at a glance.** The top of the Activity
   page, the sidebar, the tray and `proton-drive-sync status` say either
   **Everything is synced** or **Not synced yet** / **Not synced**, and why
@@ -164,13 +169,13 @@ To see what the installer would do without changing anything:
 
 | Where | What you do there |
 |---|---|
-| **Activity** | See what was synced and whether all is well. **Sync now**, **Pause sync** / **Resume sync**. |
+| **Activity** | See what was synced and whether all is well. **Sync now**, **Pause sync** / **Resume sync**. Answer when files that are no longer on Drive wait for your decision. |
 | **My computer** | The folders you sync: add, change (direction, names to skip), stop syncing. Recent sync runs. |
 | **My files** | Browse Drive; download, upload, new folder, rename, move to trash. |
 | **Photos** | Your photo timeline and albums; download and upload photos. |
 | **Shared with me** | Files others share with you, and invitations. |
 | **Trash** | Restore, delete permanently, empty the trash. |
-| **Settings** | How often to sync, notifications, tray icon at login, where downloads go, the CLI. |
+| **Settings** | How often to sync, notifications, tray icon at login, renames, moves and deletions (on or off, and how many files go to the trash without asking), where downloads go, the CLI. |
 | **Help** | Proton's guides, the log folder, and diagnostic info to copy into a bug report. |
 | **Your account** (bottom of the sidebar) | A menu with **Account and storage** (who is signed in, storage used, type your plan's size, sign out), **About**, Open Drive in the browser, Sign out and Quit. |
 
@@ -187,6 +192,10 @@ app again and click **Resume sync**.
 | 🔵 Syncing | A sync is running, or changes are waiting for the next one. |
 | ⚪ Paused | Syncing is paused. |
 | 🔴 Sync failed | The last sync had a problem; the Activity page says what. |
+
+**Your decision is needed** (with the paused mark) means: files here are no
+longer on Drive, and the app asks whether to move them to the trash or keep
+them. Nothing happens to them until you answer on the Activity page.
 
 Pausing (or quitting, logging out, an update) stops a sync before it
 finishes. That is not an error: **Recent runs** says "Stopped before it
@@ -213,6 +222,8 @@ gives the same answer (✔ or ✘).
 proton-drive-sync status      # ✔ Everything is synced, or ✘ and why; then each folder
 proton-drive-sync             # sync now
 proton-drive-sync --full      # sync now, and look through every Drive folder again
+proton-drive-sync --dry-run   # say what a sync would rename, move, remove, fetch and send; change nothing
+proton-drive-sync changes     # files that wait for your decision (then: changes remove, changes keep)
 proton-drive-sync pause       # pause syncing (resume: proton-drive-sync resume)
 proton-drive-sync help        # everything else
 ```
@@ -221,26 +232,27 @@ proton-drive-sync help        # everything else
 
 Each sync, for each synced folder:
 
-1. **Download** what is on Drive but not on this computer. A file that is on
+1. **Renames, moves and deletions** are carried over to the other side (in a
+   folder that syncs both ways, once its first sync is complete; see
+   [below](#renames-moves-and-deletions)).
+2. **Download** what is on Drive but not on this computer. A file that is on
    both is never overwritten by the one on Drive.
-2. **Upload** what was created or changed on this computer since the last
+3. **Upload** what was created or changed on this computer since the last
    sync. A changed file becomes a new version on Drive; older versions stay
    in Drive's version history.
 
 **A sync does not go through all of Drive each time.** Drive keeps a running
 count and size for every folder, and one question reads them. The app
-remembers those numbers for the synced folder and for each folder at its top
-level, as they were when this computer had everything in them. A sync asks
-for the numbers first: if they are what they were, Drive has nothing new and
-the sync is done in a few seconds. If they changed, only the top-level
-folders whose numbers changed are looked through. What the app uploads itself
-is counted, so its own uploads do not make the next sync look again.
+remembers those numbers as they were when this computer had everything. A
+sync asks for the numbers of the synced folder first: if they are what they
+were, nothing was added or removed on Drive, and the sync is done in a few
+seconds. If they changed, only the folders that lead to the change are
+looked through. What the app uploads itself is counted, so its own uploads
+do not make the next sync look again.
 
-A rename or a move on Drive, and a file brought back from Drive's trash,
-leave those numbers as they were. So every folder is still looked through
-once a day, and `proton-drive-sync --full` does it right away. When you
-delete a file on this computer that is on Drive, the next sync looks through
-its top-level folder and brings the file back (see below).
+A rename or a move on Drive leaves those numbers as they were. So a part of
+all folders is looked through in every sync as well, each folder once a day,
+and `proton-drive-sync --full` looks through all of them right away.
 
 **You can keep working while a sync runs.** A file you change, and a file or
 folder you make, while a folder is being downloaded is not taken for a
@@ -252,11 +264,57 @@ sent only if Drive's version of it is more than an hour older than the
 download. Otherwise a version that is newer on Drive could be replaced by
 mistake; save the file again later and it goes up.
 
+### Renames, moves and deletions
+
+Drive gives every file and folder an id that stays the same when the item is
+renamed or moved. After the first complete sync of a folder that syncs both
+ways, the app remembers which file here is which item on Drive. From then on:
+
+| What you do | What the next sync does |
+|---|---|
+| Rename or move a file or folder **on this computer** | Renames or moves it on Drive. Nothing is uploaded again. |
+| Rename or move a file or folder **on Drive** | Renames or moves it here. Nothing is downloaded again. |
+| Delete a file or folder **on Drive** (into its trash, or for good) | Moves the copy here to the trash of this computer, if it is still what Drive had. |
+| Restore it from **Drive's trash** | Downloads it again. |
+| Delete a file **on this computer** only | Downloads it again from Drive. To delete it for good, delete it on Drive (in **My files** or on drive.proton.me). |
+
+What is removed, and what never is:
+
+- A file goes to the **trash of this computer**, never away for good: you
+  can put it back from there.
+- Only a file that is exactly what Drive had. A file you changed here after
+  it was deleted on Drive stays, and is uploaded again.
+- Only when Drive itself says that the item is in its trash or gone. That a
+  file does not show up in a listing is never enough.
+- Files that are never synced (the names you skip, `*.tmp`, lock files) are
+  never touched. A folder that was deleted on Drive and still holds such
+  files stays here with them.
+- **When the app cannot be sure, it asks you.** A file that is here and not
+  on Drive, and of which nothing is remembered, is neither removed nor
+  uploaded: the Activity page lists it with **Move to the trash** and
+  **Keep and upload again** (from a terminal: `proton-drive-sync changes`).
+  That is the case in the first sync after this feature arrived, or after it
+  was switched off for a while. The app also asks first when more than 100
+  files were deleted on Drive since the last sync; **Settings** has that
+  number.
+- Two different files of one name, made on both sides at the same time, are
+  both kept: the one here gets "(kept apart *date*)" in its name and is
+  uploaded as well.
+
+The first sync after this feature arrived looks through every Drive folder
+once, to learn which file is which item. With thousands of folders that can
+take an hour. A rename made **only on Drive** changes none of Drive's
+numbers, so it is found within a day, or right away with
+`proton-drive-sync --full`. To see what a sync would rename, move, remove,
+fetch and send without changing anything, run `proton-drive-sync --dry-run`.
+
+To switch this off, turn off **Sync renames, moves and deletions** in
+**Settings**: nothing is then ever renamed, moved or removed, and a file that
+is on one side only is copied to the other. Folders that sync one way (upload
+only, download only) never rename, move or remove anything.
+
 What Proton's CLI cannot do yet, so this app can't either:
 
-- **Deleting or renaming** a file on one side is not repeated on the other
-  side. Delete or rename it in both places (on Drive, in **My files** or on
-  drive.proton.me).
 - A file changed **only on Drive** (for example on your phone) is not
   downloaded again over the copy on this computer. Download it from **My
   files** to replace it.
@@ -315,11 +373,16 @@ already on this computer turn green once their folder has been compared with
 Drive, which happens before the downloads. Pausing or restarting doesn't lose
 progress.
 
+**A file I deleted on Drive is still on this computer.** A sync moves it to
+the trash here when its folder syncs both ways and the file is still what
+Drive had. When the app cannot be sure, it asks instead: look at the top of
+the Activity page, or run `proton-drive-sync changes`. A file you changed
+here after deleting it on Drive is kept and uploaded again.
+
 **A sync takes long although nothing changed.** The first sync after an
 update looks through every folder once, to learn Drive's numbers. After that,
 a sync with nothing new takes seconds, and one with changes only looks
-through the top-level folders that changed. A top-level folder with very many
-subfolders takes a while each time something in it changes on Drive; folders
+through the folders that lead to the change. Folders
 of generated files (`node_modules`, build folders) can be left out under
 **My computer → names to skip**. How many Drive folders are looked at at the
 same time is `parallel_checks` in `~/.config/proton-drive-sync/config.json`

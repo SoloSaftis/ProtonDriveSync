@@ -10,11 +10,13 @@ pub mod desktop;
 pub mod engine;
 pub mod file_status;
 pub mod history;
+pub mod links;
 pub mod notify;
 pub mod paths;
 pub mod recent;
 pub mod storage;
 pub mod systemd;
+pub mod trash;
 pub mod util;
 pub mod verdict;
 

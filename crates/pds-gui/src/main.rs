@@ -8,6 +8,7 @@ mod account;
 mod actions;
 mod browser;
 mod common;
+mod held;
 mod help;
 mod icons;
 mod meter;
@@ -52,7 +53,8 @@ struct Options {
     /// Seconds before the screenshot (default 4).
     screenshot_delay: u32,
     /// What to show first: one of `PAGES`' names
-    /// (`photos:YYYY-MM-DD` opens the photos of that day).
+    /// (`photos:YYYY-MM-DD` opens the photos of that day, `sync:held` the
+    /// list of the files that wait for a decision).
     page: Option<String>,
 }
 
@@ -367,10 +369,16 @@ fn build_window(app: &adw::Application, options: &Options) {
             show_page("photos");
             photos.open_day(day);
         }
+        Some(("sync", _)) => show_page("sync"),
         _ => show_page(page),
     }
     if !(options.background && has_tray) {
         window.present();
+    }
+    if page == "sync:held" {
+        // (a dialog needs the window to be there)
+        let sync = sync.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || sync.show_held_list());
     }
     // opened while syncing is paused: nothing starts until Resume sync
     if options.screenshot.is_none() && pds_core::config::Config::load().paused {
@@ -404,7 +412,7 @@ fn main() -> glib::ExitCode {
             }
             other => {
                 eprintln!("proton-drive-sync-gui: unknown option {other}");
-                eprintln!("Options: --background  --no-tray  --page sync|computer|files|photos[:YYYY-MM-DD]|shared|trash|settings|account|about|help  --screenshot FILE.png");
+                eprintln!("Options: --background  --no-tray  --page sync[:held]|computer|files|photos[:YYYY-MM-DD]|shared|trash|settings|account|about|help  --screenshot FILE.png");
                 return glib::ExitCode::from(2);
             }
         }

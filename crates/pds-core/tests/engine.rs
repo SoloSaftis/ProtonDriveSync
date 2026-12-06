@@ -26,7 +26,7 @@ impl World {
             COUNTER.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = fs::remove_dir_all(&root);
-        for dir in ["remote/my-files", "ctl", "state", "local"] {
+        for dir in ["remote/my-files", "ctl", "state", "local", "trash"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let root = root.canonicalize().unwrap();
@@ -57,6 +57,8 @@ impl World {
                 local: root.join("local").display().to_string(),
                 ..Pair::default()
             }],
+            // what a sync removes never goes to the trash of whoever runs the tests
+            trash_home: Some(root.join("trash")),
             ..Config::default()
         };
         World { root, config, log: Mutex::new(Vec::new()) }
@@ -820,6 +822,8 @@ fn wait_for_call(w: &World, mark: usize, what: &str) {
 #[test]
 fn drive_folders_that_did_not_change_are_not_walked_through_again() {
     let mut w = World::new("seen");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     World::put(w.remote("Docs/a.txt"), "alpha");
     World::put(w.remote("Docs/deep/b.txt"), "beta");
     World::put(w.remote("Photos/p.jpg"), "jpeg");
@@ -887,7 +891,9 @@ fn drive_folders_that_did_not_change_are_not_walked_through_again() {
 
 #[test]
 fn after_an_upload_the_folder_is_not_walked_through_again() {
-    let w = World::new("sent");
+    let mut w = World::new("sent");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     World::put(w.remote("Docs/a.txt"), "alpha");
     World::put(w.remote("Other/o.txt"), "o");
     assert!(w.run_one().ok, "{}", w.log_text());
@@ -924,7 +930,9 @@ fn after_an_upload_the_folder_is_not_walked_through_again() {
 
 #[test]
 fn what_someone_else_adds_during_an_upload_is_not_missed() {
-    let w = World::new("race");
+    let mut w = World::new("race");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     World::put(w.remote("Docs/a.txt"), "alpha");
     assert!(w.run_one().ok, "{}", w.log_text());
     World::tick();
@@ -978,7 +986,9 @@ fn a_picture_without_a_preview_does_not_fail_the_upload() {
 
 #[test]
 fn a_file_edited_during_a_broken_download_stays_where_it_is() {
-    let w = World::new("edited");
+    let mut w = World::new("edited");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     World::put(w.remote("Docs/report.txt"), "as on Drive");
     assert!(w.run_one().ok, "{}", w.log_text());
     World::tick();
@@ -1085,7 +1095,9 @@ fn folders_are_compared_by_path_where_ids_do_not_work() {
 
 #[test]
 fn a_folder_looked_through_and_sent_to_in_one_run_stays_in_step() {
-    let w = World::new("both");
+    let mut w = World::new("both");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     World::put(w.remote("Docs/a.txt"), "alpha");
     World::put(w.remote("Docs/sub/b.txt"), "beta");
     assert!(w.run_one().ok, "{}", w.log_text());
@@ -1119,7 +1131,9 @@ fn a_folder_looked_through_and_sent_to_in_one_run_stays_in_step() {
 
 #[test]
 fn a_sent_file_that_is_on_drive_already_is_not_counted_as_new() {
-    let w = World::new("fresh");
+    let mut w = World::new("fresh");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     World::put(w.remote("Docs/a.txt"), "alpha");
     World::put(w.remote("Docs/sub/b.txt"), "beta");
     assert!(w.run_one().ok, "{}", w.log_text());
@@ -1149,7 +1163,9 @@ fn a_sent_file_that_is_on_drive_already_is_not_counted_as_new() {
 
 #[test]
 fn an_upload_into_very_many_folders_is_checked_by_looking_through_drive() {
-    let w = World::new("manynew");
+    let mut w = World::new("manynew");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     for i in 0..66 {
         World::put(w.remote(&format!("Many/d{i}/f.txt")), "f");
     }
@@ -1197,7 +1213,9 @@ fn a_download_only_folder_fetches_what_was_removed_locally() {
 
 #[test]
 fn what_is_edited_while_drive_is_looked_through_still_goes_up() {
-    let w = World::new("during");
+    let mut w = World::new("during");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     World::put(w.remote("Docs/a.txt"), "alpha");
     World::put(w.remote("Docs/sub/b.txt"), "beta");
     assert!(w.run_one().ok, "{}", w.log_text());
@@ -1240,7 +1258,9 @@ fn what_is_edited_while_drive_is_looked_through_still_goes_up() {
 
 #[test]
 fn what_was_fetched_and_then_changed_here_goes_up_unless_drive_changed_too() {
-    let w = World::new("fetched");
+    let mut w = World::new("fetched");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     World::put(w.remote("Docs/a.txt"), "alpha");
     assert!(w.run_one().ok, "{}", w.log_text());
     World::tick();
@@ -1276,7 +1296,9 @@ fn what_was_fetched_and_then_changed_here_goes_up_unless_drive_changed_too() {
 
 #[test]
 fn nothing_is_uploaded_before_drive_was_asked_what_is_new() {
-    let w = World::new("unsorted");
+    let mut w = World::new("unsorted");
+    // (the passes that sync a pair where deletions, renames and moves are not synced)
+    w.config.sync_moves_and_deletions = false;
     World::put(w.remote("Docs/a.txt"), "alpha");
     World::put(w.remote("Docs/sub/b.txt"), "beta");
     assert!(w.run_one().ok, "{}", w.log_text());
@@ -1314,4 +1336,1275 @@ fn nothing_is_uploaded_before_drive_was_asked_what_is_new() {
     assert_eq!(World::read(w.remote("Docs/sub/mine.txt")), "mine", "{}", w.log_text());
     assert_eq!(World::read(w.remote("Docs/a.txt")), "alpha, edited", "{}", w.log_text());
     assert_eq!(uploaded_files(&w), vec!["Docs/a.txt", "Docs/sub/mine.txt"]);
+}
+
+// ---------------------------------------------------------------------------
+// Deletions, renames and moves (a pair that syncs both ways, once it has
+// synced completely)
+// ---------------------------------------------------------------------------
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
+
+use pds_core::cli::Cli;
+use pds_core::links::{self, Decision, Held};
+
+impl World {
+    /// Proton's program, to change what is on Drive like a person does there.
+    fn cli(&self) -> Cli {
+        Cli::new(self.root.join("proton-drive"))
+    }
+
+    /// The id Drive has for the item at `rel`.
+    fn uid(&self, rel: &str) -> String {
+        self.cli().info(&format!("/my-files/{rel}")).unwrap()["uid"].as_str().unwrap().to_string()
+    }
+
+    /// Where a sync puts a file or folder of that name that it removes.
+    fn trashed(&self, name: &str) -> PathBuf {
+        self.root.join("trash/files").join(name)
+    }
+
+    fn preview(&self) -> engine::PairOutcome {
+        let log = |msg: &str| self.log.lock().unwrap().push(msg.to_string());
+        match engine::preview(&self.config, &self.state(), None, &Cancel::new(), &log) {
+            RunResult::Done(mut outcomes) => outcomes.remove(0),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+fn ino(path: PathBuf) -> u64 {
+    fs::metadata(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).ino()
+}
+
+/// Every file (with what is in it) and folder below `dir`.
+fn tree(dir: &Path) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in fs::read_dir(&at).unwrap().flatten() {
+            let rel = entry.path().strip_prefix(dir).unwrap().display().to_string();
+            if entry.path().is_dir() {
+                found.insert(format!("{rel}/"), String::new());
+                stack.push(entry.path());
+            } else {
+                found.insert(rel, String::from_utf8_lossy(&fs::read(entry.path()).unwrap_or_default()).into_owned());
+            }
+        }
+    }
+    found
+}
+
+/// What both sides hold; the same once they are in step.
+fn both(w: &World) -> BTreeMap<String, String> {
+    let (here, there) = (tree(&w.local("")), tree(&w.remote("")));
+    assert_eq!(here, there, "{}", w.log_text());
+    here
+}
+
+/// A sync that finds nothing to do asks Drive three things, and no more.
+fn assert_quiet(w: &World, at: usize) {
+    let calls = calls_since(w, at);
+    let mut lines: Vec<&str> = calls.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["filesystem info /my-files -j", "filesystem list /trash -j", "filesystem size /my-files -j"], "{}", w.log_text());
+}
+
+fn quiet_run(w: &World) {
+    let at = mark(w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.uploaded + outcome.fetched + outcome.renamed + outcome.removed + outcome.held_new == 0, "{outcome:?} {}", w.log_text());
+    assert_quiet(w, at);
+}
+
+/// The first complete sync, and the sync after it, which looks through
+/// Drive once and remembers which item is which.
+fn settle(w: &World) {
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed + outcome.renamed + outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert!(w.state().join("links.json").exists(), "{}", w.log_text());
+}
+
+/// Makes every look at a Drive folder older than a day: the next sync looks
+/// at each folder again (as it does, a part of them at a time).
+fn age_looks(w: &World) {
+    let file = w.state().join("links.json");
+    let mut remembered: serde_json::Value = serde_json::from_str(&World::read(file.clone())).unwrap();
+    let back = engine::FULL_WALK_SECS + 60;
+    remembered["root_seen"] = (remembered["root_seen"].as_i64().unwrap() - back).into();
+    for (_, node) in remembered["nodes"].as_object_mut().unwrap() {
+        if let Some(seen) = node.get("l").and_then(serde_json::Value::as_i64) {
+            node["l"] = (seen - back).into();
+        }
+    }
+    fs::write(&file, remembered.to_string()).unwrap();
+}
+
+fn lists_by_id(calls: &str) -> usize {
+    calls.lines().filter(|l| l.starts_with("filesystem list /my-files/uid~")).count()
+}
+
+#[test]
+fn what_is_new_on_either_side_is_copied_and_little_else_is_asked() {
+    let mut w = World::new("linked");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/deep/b.txt"), "beta");
+    World::put(w.remote("Photos/p.jpg"), "jpeg");
+    World::put(w.remote("top.txt"), "top");
+    settle(&w);
+    assert!(w.log_text().contains("remembered 4 file(s) and 3 folder(s) that are on both sides"), "{}", w.log_text());
+    assert!(!w.calls().contains("filesystem upload"), "{}", w.calls());
+
+    // 1: nothing changed anywhere
+    quiet_run(&w);
+
+    // 2: new on Drive in one folder: the folders on the way are listed, and the file is fetched by its id
+    World::put(w.remote("Docs/deep/new.txt"), "new on Drive");
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 1 && outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert_eq!(World::read(w.local("Docs/deep/new.txt")), "new on Drive");
+    assert!(calls.contains("filesystem list /my-files -j") && lists_by_id(&calls) == 2, "Docs and Docs/deep, not Photos: {calls}");
+    let downloads: Vec<&str> = calls.lines().filter(|l| l.starts_with("filesystem download")).collect();
+    assert_eq!(downloads.len(), 1, "{calls}");
+    assert!(downloads[0].contains(" /my-files/uid~") && downloads[0].ends_with(&w.local("Docs/deep").display().to_string()), "{calls}");
+    assert!(!calls.contains("filesystem upload"), "{calls}");
+    quiet_run(&w);
+
+    // 3: what is deleted here, and not on Drive, comes back
+    World::tick();
+    fs::remove_file(w.local("Photos/p.jpg")).unwrap();
+    fs::remove_file(w.local("top.txt")).unwrap();
+    fs::remove_dir_all(w.local("Docs/deep")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 4 && outcome.removed == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/deep/new.txt")), "new on Drive");
+    assert_eq!(World::read(w.local("top.txt")), "top");
+    both(&w);
+    quiet_run(&w);
+
+    // 4: a changed file, and a new one in a new folder, go up; Drive's totals are accounted for
+    World::tick();
+    World::put(w.local("Docs/new/n.txt"), "new here");
+    World::put(w.local("Docs/a.txt"), "alpha, edited");
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.uploaded == 2 && outcome.fetched == 0, "{outcome:?} {}", w.log_text());
+    assert!(!calls_since(&w, at).contains("filesystem download"), "{}", calls_since(&w, at));
+    assert_eq!(World::read(w.remote("Docs/a.txt")), "alpha, edited");
+    both(&w);
+    quiet_run(&w);
+
+    // 5: with other names left out of the sync, what was remembered is void: all is looked through, nothing is removed
+    w.config.pairs[0].exclude = vec!["*.bak".to_string()];
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed + outcome.held + outcome.renamed + outcome.uploaded + outcome.fetched == 0, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text().contains("the names that are not synced were changed"), "{}", w.log_text());
+    assert_eq!(lists_by_id(&calls_since(&w, at)), 4, "{}", calls_since(&w, at));
+    quiet_run(&w);
+}
+
+#[test]
+fn what_is_deleted_on_drive_goes_to_the_trash_here() {
+    let w = World::new("deleted");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/b.txt"), "beta");
+    World::put(w.remote("Docs/sub/c.txt"), "gamma");
+    World::put(w.remote("top.txt"), "top");
+    settle(&w);
+
+    // one file is moved to Drive's trash, another is deleted there for good
+    w.cli().trash("/my-files/Docs/a.txt").unwrap();
+    fs::remove_file(w.remote("Docs/b.txt")).unwrap();
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 2 && outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert!(!w.local("Docs/a.txt").exists() && !w.local("Docs/b.txt").exists());
+    // ... into the desktop's trash, from where they can be brought back
+    assert_eq!(World::read(w.trashed("a.txt")), "alpha");
+    assert_eq!(World::read(w.trashed("b.txt")), "beta");
+    let record = World::read(w.root.join("trash/info/a.txt.trashinfo"));
+    assert!(record.contains(&format!("Path={}", w.local("Docs/a.txt").display())), "{record}");
+    assert!(w.log_text().contains("moved to the trash (moved to Drive's trash): Docs/a.txt"), "{}", w.log_text());
+    assert!(w.log_text().contains("moved to the trash (deleted on Drive): Docs/b.txt"), "{}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(!calls.contains("filesystem upload") && !calls.contains("filesystem download"), "{calls}");
+    assert_eq!(World::read(w.local("Docs/sub/c.txt")), "gamma");
+    let entry = history::load(&w.state()).pop().unwrap();
+    assert!(entry.summary().contains("2 moved to the trash (deleted on Drive)"), "{}", entry.summary());
+    quiet_run(&w);
+
+    // a file that was changed here since stays, and goes to Drive again
+    World::tick();
+    World::put(w.local("Docs/sub/c.txt"), "gamma, and more");
+    fs::remove_file(w.remote("Docs/sub/c.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 0 && outcome.uploaded == 1, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text().contains("Docs/sub/c.txt was deleted on Drive, but changed here since: it stays, and is sent to Drive again"), "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/sub/c.txt")), "gamma, and more");
+    assert!(!w.trashed("c.txt").exists());
+    quiet_run(&w);
+
+    // what is put back from Drive's trash comes back here
+    w.cli().restore("/trash/a.txt").unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/a.txt")), "alpha");
+    both(&w);
+    quiet_run(&w);
+
+    // a file deleted here, and not on Drive, is not deleted on Drive
+    World::tick();
+    fs::remove_file(w.local("top.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("top.txt")), "top");
+    assert!(w.remote("top.txt").exists());
+}
+
+#[test]
+fn a_folder_deleted_on_drive_goes_with_what_did_not_change_in_it() {
+    let w = World::new("delfolder");
+    for (rel, text) in [
+        ("Keep/k.txt", "k"),
+        ("Gone/a.txt", "a"),
+        ("Gone/sub/b.txt", "b"),
+        ("Gone/sub/deep/c.txt", "c"),
+        ("Mixed/old.txt", "old"),
+        ("Mixed/edited.txt", "as on Drive"),
+        ("Mixed/sub/x.txt", "x"),
+    ] {
+        World::put(w.remote(rel), text);
+    }
+    settle(&w);
+    World::tick();
+
+    // one folder goes to Drive's trash, another is deleted for good, with a
+    // file that was changed here meanwhile and one that is new here
+    w.cli().trash("/my-files/Gone").unwrap();
+    fs::remove_dir_all(w.remote("Mixed")).unwrap();
+    World::put(w.local("Mixed/edited.txt"), "edited here");
+    World::put(w.local("Mixed/new-here.txt"), "new here");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 5 && outcome.uploaded == 2, "{outcome:?} {}", w.log_text());
+    // nothing in it but what Drive deleted: the folder goes as one item
+    assert!(!w.local("Gone").exists());
+    assert_eq!(World::read(w.trashed("Gone/sub/deep/c.txt")), "c");
+    assert_eq!(World::read(w.trashed("Gone/a.txt")), "a");
+    assert!(w.root.join("trash/info/Gone.trashinfo").exists());
+    // the other one: file by file; what changed here or is new stays, and is on Drive again
+    assert_eq!(World::read(w.trashed("old.txt")), "old");
+    assert_eq!(World::read(w.trashed("x.txt")), "x");
+    assert!(!w.local("Mixed/old.txt").exists() && !w.local("Mixed/sub").exists());
+    assert_eq!(World::read(w.remote("Mixed/edited.txt")), "edited here");
+    assert_eq!(World::read(w.remote("Mixed/new-here.txt")), "new here");
+    assert!(!w.remote("Mixed/old.txt").exists() && !w.remote("Gone").exists());
+    assert_eq!(World::read(w.local("Keep/k.txt")), "k");
+    both(&w);
+    quiet_run(&w);
+}
+
+#[test]
+fn a_file_that_is_not_on_drive_at_the_first_look_waits_for_the_person() {
+    let w = World::new("held");
+    World::put(w.remote("Auth/keep.txt"), "keep");
+    World::put(w.remote("Auth/exported.csv"), "secret");
+    World::put(w.remote("Other/o.txt"), "o");
+    // synced completely, by a version that did not remember which item is which
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+    // then the file is deleted on Drive, for good
+    fs::remove_file(w.remote("Auth/exported.csv")).unwrap();
+
+    // Nothing proves that it was deleted there: it is neither removed nor sent again
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 1 && outcome.held_new == 1 && outcome.removed == 0 && outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("Auth/exported.csv")), "secret");
+    assert!(!w.remote("Auth/exported.csv").exists() && uploaded_files(&w).is_empty(), "{}", w.calls());
+    let held = Held::load(&w.state());
+    assert_eq!(held.items.len(), 1);
+    assert!(held.items[0].path == "Auth/exported.csv" && !held.items[0].proven && held.files() == 1, "{held:?}");
+    assert!(w.log_text().contains("1 file(s) here are not on Drive any more. They are neither removed nor uploaded until you decide"), "{}", w.log_text());
+    let entry = history::load(&w.state()).pop().unwrap();
+    assert!(entry.summary().contains("1 file(s) wait for your decision"), "{}", entry.summary());
+
+    // ... however often it syncs, and the person is told once
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 1 && outcome.held_new == 0, "{outcome:?}");
+    assert_quiet(&w, at);
+
+    // ... also when the file is renamed or moved meanwhile, or changed
+    World::tick();
+    let inode = ino(w.local("Auth/exported.csv"));
+    fs::rename(w.local("Auth/exported.csv"), w.local("Other/moved.csv")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 1 && outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(Held::load(&w.state()).items[0].path, "Other/moved.csv");
+    World::put(w.local("Other/moved.csv"), "secret, and more");
+    assert_eq!(ino(w.local("Other/moved.csv")), inode);
+    fs::rename(w.local("Other/moved.csv"), w.local("Other/again.csv")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 1 && outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(Held::load(&w.state()).items[0].path, "Other/again.csv");
+    assert!(uploaded_files(&w).is_empty(), "{:?}", uploaded_files(&w));
+
+    // "remove": but it changed since the person was asked, so they are asked again about what it is now
+    assert_eq!(links::decide(&w.state(), Decision::Remove, &[]).unwrap(), 1);
+    assert!(links::undecided(&w.state()).is_empty());
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 1 && outcome.removed == 0, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text().contains("Other/again.csv changed since you were asked: it stays until you decide again"), "{}", w.log_text());
+    assert_eq!(World::read(w.local("Other/again.csv")), "secret, and more");
+    assert_eq!(links::undecided(&w.state()).len(), 1);
+
+    // "remove" again: it goes to the trash, and never to Drive
+    assert_eq!(links::decide(&w.state(), Decision::Remove, &[]).unwrap(), 1);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 0 && outcome.removed == 1 && outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    assert!(!w.local("Other/again.csv").exists());
+    assert_eq!(World::read(w.trashed("again.csv")), "secret, and more");
+    assert!(!w.state().join("held.json").exists() && uploaded_files(&w).is_empty());
+    assert!(tree(&w.remote("")).keys().all(|path| !path.ends_with(".csv")), "{:?}", tree(&w.remote("")));
+    both(&w);
+    quiet_run(&w);
+}
+
+#[test]
+fn a_held_file_the_person_keeps_goes_to_drive_again() {
+    let w = World::new("heldkeep");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/gone.txt"), "was deleted on Drive");
+    World::put(w.remote("Docs/gone-too.txt"), "this one too");
+    World::put(w.local("Only/here/x.txt"), "never on Drive");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+    fs::remove_file(w.remote("Docs/gone.txt")).unwrap();
+    fs::remove_file(w.remote("Docs/gone-too.txt")).unwrap();
+    // (a folder that is only here, with a file of before the last sync: Drive had it then)
+    fs::remove_dir_all(w.remote("Only")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 3 && outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    let mut paths: Vec<String> = links::undecided(&w.state()).into_iter().map(|item| item.path).collect();
+    paths.sort();
+    assert_eq!(paths, ["Docs/gone-too.txt", "Docs/gone.txt", "Only/here/x.txt"]);
+
+    // one is kept, one is removed, one is left for later
+    assert_eq!(links::decide(&w.state(), Decision::Keep, &["Docs/gone.txt".to_string()]).unwrap(), 1);
+    assert_eq!(links::decide(&w.state(), Decision::Remove, &["Only/here/x.txt".to_string()]).unwrap(), 1);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 1 && outcome.uploaded == 1 && outcome.removed == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/gone.txt")), "was deleted on Drive");
+    assert_eq!(World::read(w.trashed("x.txt")), "never on Drive");
+    assert!(!w.local("Only").exists(), "the folders that were only here, and are empty now, go as well");
+    assert_eq!(World::read(w.local("Docs/gone-too.txt")), "this one too");
+    assert!(!w.remote("Docs/gone-too.txt").exists());
+    assert_eq!(links::undecided(&w.state()).len(), 1);
+
+    // the one that is left appears on Drive again (put there by another device): nothing to decide any more
+    World::put(w.remote("Docs/gone-too.txt"), "this one too");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 0 && outcome.removed == 0, "{outcome:?} {}", w.log_text());
+    assert!(!w.state().join("held.json").exists());
+    both(&w);
+    quiet_run(&w);
+}
+
+const MOVES_TREE: [(&str, &str); 6] =
+    [("Docs/a.txt", "alpha"), ("Docs/b.txt", "beta"), ("Docs/sub/c.txt", "gamma"), ("Other/o.txt", "omega"), ("Folder/x.txt", "x"), ("Folder/in/y.txt", "y")];
+
+fn no_copies_kept_apart(w: &World) {
+    assert!(tree(&w.local("")).keys().all(|path| !path.contains("kept apart")), "{:?} {}", tree(&w.local("")), w.log_text());
+}
+
+#[test]
+fn what_is_renamed_or_moved_on_drive_is_renamed_or_moved_here() {
+    let w = World::new("drivemoves");
+    for (rel, text) in MOVES_TREE {
+        World::put(w.remote(rel), text);
+    }
+    settle(&w);
+    let inode: BTreeMap<&str, u64> = MOVES_TREE.iter().map(|(rel, _)| (*rel, ino(w.local(rel)))).collect();
+    let folder = ino(w.local("Folder"));
+
+    // a file is renamed, one is moved, a folder is renamed, and a file is moved into it under another name
+    fs::rename(w.remote("Docs/a.txt"), w.remote("Docs/a-renamed.txt")).unwrap();
+    fs::rename(w.remote("Docs/sub/c.txt"), w.remote("Other/c.txt")).unwrap();
+    fs::rename(w.remote("Folder"), w.remote("Renamed")).unwrap();
+    fs::rename(w.remote("Docs/b.txt"), w.remote("Renamed/in/b2.txt")).unwrap();
+    // None of it changes what the Drive folder holds in all. It is found when
+    // the folders are looked at (each of them once a day), or at once by `sync --full`.
+    quiet_run(&w);
+    engine::forget_seen(&w.state(), "default");
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.renamed == 4 && outcome.fetched + outcome.uploaded + outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(!calls.contains("filesystem download") && !calls.contains("filesystem upload"), "{calls}");
+    // the very files and folders, not copies of them
+    assert_eq!(ino(w.local("Docs/a-renamed.txt")), inode["Docs/a.txt"]);
+    assert_eq!(ino(w.local("Other/c.txt")), inode["Docs/sub/c.txt"]);
+    assert_eq!(ino(w.local("Renamed")), folder);
+    assert_eq!(ino(w.local("Renamed/in/b2.txt")), inode["Docs/b.txt"]);
+    assert_eq!(ino(w.local("Renamed/x.txt")), inode["Folder/x.txt"]);
+    both(&w);
+    assert!(w.log_text().contains("renamed here as on Drive: Folder -> Renamed"), "{}", w.log_text());
+    assert!(!w.state().join("look-through-all").exists());
+    quiet_run(&w);
+
+    // two files swap their names
+    for (from, to) in [("Other/o.txt", "Other/tmp"), ("Other/c.txt", "Other/o.txt"), ("Other/tmp", "Other/c.txt")] {
+        fs::rename(w.remote(from), w.remote(to)).unwrap();
+    }
+    // ... and so do two folders, with a file renamed in one of them
+    for (from, to) in [("Renamed", "Tmp"), ("Docs", "Renamed"), ("Tmp", "Docs"), ("Docs/x.txt", "Docs/x2.txt")] {
+        fs::rename(w.remote(from), w.remote(to)).unwrap();
+    }
+    quiet_run(&w);
+    age_looks(&w);
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.renamed == 5 && outcome.fetched + outcome.uploaded + outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(!calls.contains("filesystem download") && !calls.contains("filesystem upload"), "{calls}");
+    assert_eq!(World::read(w.local("Other/o.txt")), "gamma");
+    assert_eq!(World::read(w.local("Other/c.txt")), "omega");
+    assert_eq!((ino(w.local("Other/o.txt")), ino(w.local("Other/c.txt"))), (inode["Docs/sub/c.txt"], inode["Other/o.txt"]));
+    assert_eq!(ino(w.local("Docs")), folder);
+    assert_eq!(ino(w.local("Docs/x2.txt")), inode["Folder/x.txt"]);
+    assert_eq!(World::read(w.local("Renamed/a-renamed.txt")), "alpha");
+    both(&w);
+    no_copies_kept_apart(&w);
+    quiet_run(&w);
+
+    // Drive gives a file the name that a new file here took meanwhile: that
+    // one gets a name of its own, and goes to Drive as well
+    World::tick();
+    fs::rename(w.remote("Other/o.txt"), w.remote("Other/taken.txt")).unwrap();
+    World::put(w.local("Other/taken.txt"), "made here");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.renamed == 1 && outcome.uploaded == 1 && outcome.removed == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("Other/taken.txt")), "gamma");
+    let all = both(&w);
+    let apart: Vec<(&String, &String)> = all.iter().filter(|(path, _)| path.contains("kept apart")).collect();
+    assert!(apart.len() == 1 && apart[0].0.starts_with("Other/taken (kept apart ") && apart[0].0.ends_with(").txt") && apart[0].1 == "made here", "{apart:?}");
+    quiet_run(&w);
+
+    // a folder that Drive renames while a new file here waits to go into it gets its new name first
+    World::tick();
+    fs::rename(w.remote("Renamed"), w.remote("Papers")).unwrap();
+    World::put(w.local("Renamed/sub/fresh.txt"), "fresh");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.renamed == 1 && outcome.uploaded == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.remote("Papers/sub/fresh.txt")), "fresh");
+    assert!(!w.remote("Renamed").exists() && !w.local("Renamed").exists());
+    both(&w);
+    quiet_run(&w);
+}
+
+#[test]
+fn what_is_renamed_or_moved_here_is_renamed_or_moved_on_drive() {
+    let w = World::new("localmoves");
+    for (rel, text) in MOVES_TREE {
+        World::put(w.remote(rel), text);
+    }
+    settle(&w);
+    let id: BTreeMap<&str, String> = MOVES_TREE.iter().map(|(rel, _)| (*rel, w.uid(rel))).collect();
+    let folder = w.uid("Folder");
+    World::tick();
+
+    // a file is renamed, one is moved, a folder is renamed, and a file is moved into folders that are new
+    fs::rename(w.local("Docs/a.txt"), w.local("Docs/a2.txt")).unwrap();
+    fs::rename(w.local("Docs/sub/c.txt"), w.local("Other/c.txt")).unwrap();
+    fs::rename(w.local("Folder"), w.local("Local name")).unwrap();
+    fs::create_dir_all(w.local("New/deep")).unwrap();
+    fs::rename(w.local("Docs/b.txt"), w.local("New/deep/b.txt")).unwrap();
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.renamed == 4 && outcome.fetched + outcome.uploaded + outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(!calls.contains("filesystem download") && !calls.contains("filesystem upload"), "{calls}");
+    // the very items on Drive, not new ones
+    assert_eq!(w.uid("Docs/a2.txt"), id["Docs/a.txt"]);
+    assert_eq!(w.uid("Other/c.txt"), id["Docs/sub/c.txt"]);
+    assert_eq!(w.uid("Local name"), folder);
+    assert_eq!(w.uid("Local name/in/y.txt"), id["Folder/in/y.txt"]);
+    assert_eq!(w.uid("New/deep/b.txt"), id["Docs/b.txt"]);
+    both(&w);
+    assert!(w.log_text().contains("renamed on Drive as here: Folder -> Local name"), "{}", w.log_text());
+    quiet_run(&w);
+
+    // a file is renamed here to a name that a new file on Drive took meanwhile: both are kept
+    World::tick();
+    World::put(w.remote("Docs/taken.txt"), "new on Drive");
+    fs::rename(w.local("Docs/a2.txt"), w.local("Docs/taken.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/taken.txt")), "new on Drive");
+    assert_eq!(World::read(w.local("Docs/a2.txt")), "alpha", "Drive's copy keeps its name, and comes back");
+    assert_eq!(w.uid("Docs/a2.txt"), id["Docs/a.txt"]);
+    let all = both(&w);
+    let apart: Vec<(&String, &String)> = all.iter().filter(|(path, _)| path.contains("kept apart")).collect();
+    assert!(apart.len() == 1 && apart[0].0.starts_with("Docs/taken (kept apart ") && apart[0].1 == "alpha", "{apart:?}");
+    quiet_run(&w);
+
+    // a file that was deleted on Drive and renamed here meanwhile stays, as a new file
+    World::tick();
+    fs::remove_file(w.remote("Other/c.txt")).unwrap();
+    fs::rename(w.local("Other/c.txt"), w.local("Other/mine.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 0 && outcome.uploaded == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.remote("Other/mine.txt")), "gamma");
+    assert!(!w.trashed("c.txt").exists() && !w.trashed("mine.txt").exists());
+    both(&w);
+    quiet_run(&w);
+
+    // a folder renamed here, with a file changed and a file renamed inside it
+    World::tick();
+    fs::rename(w.local("Local name"), w.local("Again")).unwrap();
+    World::put(w.local("Again/x.txt"), "x, edited");
+    fs::rename(w.local("Again/in/y.txt"), w.local("Again/in/y2.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.renamed == 2 && outcome.uploaded == 1 && outcome.fetched == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(w.uid("Again"), folder);
+    assert_eq!(w.uid("Again/x.txt"), id["Folder/x.txt"]);
+    assert_eq!(w.uid("Again/in/y2.txt"), id["Folder/in/y.txt"]);
+    assert_eq!(World::read(w.remote("Again/x.txt")), "x, edited");
+    both(&w);
+    quiet_run(&w);
+}
+
+#[test]
+fn many_deletions_at_once_wait_for_the_person() {
+    let mut w = World::new("limit");
+    w.config.removal_limit = 2;
+    for i in 0..5 {
+        World::put(w.remote(&format!("Docs/f{i}.txt")), &format!("f{i}"));
+    }
+    World::put(w.remote("Keep/k.txt"), "k");
+    settle(&w);
+
+    for i in 0..4 {
+        fs::remove_file(w.remote(&format!("Docs/f{i}.txt"))).unwrap();
+    }
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 0 && outcome.held == 4 && outcome.held_new == 4, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text().contains("Drive no longer has 4 file(s) that are here: more than 2 at once, so none is removed until you say so"), "{}", w.log_text());
+    assert!((0..5).all(|i| w.local(&format!("Docs/f{i}.txt")).exists()));
+    assert!(Held::load(&w.state()).items.iter().all(|item| item.proven) && !w.root.join("trash/files").exists());
+    // it stays so, and nothing of it goes to Drive
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held == 4 && outcome.held_new == 0 && outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    assert_quiet(&w, at);
+
+    // one is kept, the others go
+    assert_eq!(links::decide(&w.state(), Decision::Keep, &["Docs/f0.txt".to_string()]).unwrap(), 1);
+    assert_eq!(links::decide(&w.state(), Decision::Remove, &[]).unwrap(), 3);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 3 && outcome.uploaded == 1 && outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/f0.txt")), "f0");
+    assert!((1..4).all(|i| World::read(w.trashed(&format!("f{i}.txt"))) == format!("f{i}")));
+    both(&w);
+    quiet_run(&w);
+
+    // as many as the limit go without a question
+    fs::remove_file(w.remote("Docs/f4.txt")).unwrap();
+    fs::remove_file(w.remote("Keep/k.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 2 && outcome.held == 0, "{outcome:?} {}", w.log_text());
+    both(&w);
+}
+
+#[test]
+fn what_is_moved_out_of_the_synced_drive_folder_is_gone_like_what_is_deleted() {
+    let mut w = World::new("movedout");
+    w.config.pairs[0].remote = "/my-files/Synced".to_string();
+    World::put(w.remote("Synced/a.txt"), "alpha");
+    World::put(w.remote("Synced/sub/b.txt"), "beta");
+    World::put(w.remote("Synced/stays.txt"), "stays");
+    World::put(w.remote("Elsewhere/e.txt"), "not synced");
+    settle(&w);
+    assert!(w.local("sub/b.txt").exists() && !w.local("Elsewhere").exists() && !w.local("e.txt").exists());
+
+    fs::rename(w.remote("Synced/a.txt"), w.remote("Elsewhere/a.txt")).unwrap();
+    fs::rename(w.remote("Synced/sub"), w.remote("Elsewhere/sub")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 2 && outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text().contains("moved to the trash (moved out of the synced folder on Drive): a.txt"), "{}", w.log_text());
+    assert_eq!(World::read(w.trashed("a.txt")), "alpha");
+    assert_eq!(World::read(w.trashed("sub/b.txt")), "beta");
+    assert_eq!(World::read(w.local("stays.txt")), "stays");
+    assert_eq!(World::read(w.remote("Elsewhere/sub/b.txt")), "beta", "nothing is changed on Drive");
+
+    // and what is moved in is new
+    fs::rename(w.remote("Elsewhere/e.txt"), w.remote("Synced/e.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("e.txt")), "not synced");
+}
+
+#[test]
+fn nothing_is_removed_when_drive_cannot_be_asked_for_sure() {
+    let w = World::new("doubt");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/b.txt"), "beta");
+    World::put(w.remote("Other/o.txt"), "omega");
+    World::put(w.remote("Other/p.txt"), "pi");
+    settle(&w);
+
+    // Drive's trash cannot be listed: what was moved there is found by a later sync
+    w.cli().trash("/my-files/Docs/a.txt").unwrap();
+    w.ctl("fail-trash-list", "");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 0, "{outcome:?} {}", w.log_text());
+    assert!(w.local("Docs/a.txt").exists());
+    fs::remove_file(w.root.join("ctl/fail-trash-list")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 1, "{outcome:?} {}", w.log_text());
+    assert!(w.trashed("a.txt").exists());
+
+    // Drive does not answer for items that are there: "not found" for another one proves nothing
+    fs::remove_file(w.remote("Docs/b.txt")).unwrap();
+    w.ctl("fail-info", "Docs\nOther\n");
+    let outcome = w.run_one();
+    assert!(!outcome.ok && outcome.removed == 0 && outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert!(w.local("Docs/b.txt").exists() && uploaded_files(&w).is_empty());
+    assert!(w.log_text().contains("Drive does not answer for the id of an item that is there: nothing is removed here in this sync"), "{}", w.log_text());
+    w.ctl("fail-info", "");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.trashed("b.txt")), "beta");
+
+    // Drive has an item whose name cannot be read: it is left alone, and so is everything here
+    World::put(w.remote("Other/odd-name.txt"), "odd");
+    w.ctl("unreadable", "odd-name.txt\n");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed + outcome.fetched + outcome.held + outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("Other/o.txt")), "omega");
+    // ... while what Drive deleted in that folder still goes: its id says so, not the listing
+    fs::remove_file(w.remote("Other/p.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.trashed("p.txt")), "pi");
+    w.ctl("unreadable", "");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 1, "{outcome:?} {}", w.log_text());
+
+    // a folder cannot be listed: the sync fails, nothing is sent into that folder, and the next sync does it all
+    World::tick();
+    World::put(w.local("Other/mine.txt"), "mine");
+    World::put(w.local("Docs/also-mine.txt"), "also mine");
+    w.ctl("fail-list", "Other\n");
+    let outcome = w.run_one();
+    assert!(!outcome.ok && outcome.errors.iter().any(|e| e.contains("could not look at Other on Drive")), "{outcome:?}");
+    assert!(!w.remote("Other/mine.txt").exists(), "{}", w.log_text());
+    w.ctl("fail-list", "");
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.remote("Other/mine.txt")), "mine");
+    both(&w);
+}
+
+#[test]
+fn where_items_cannot_be_found_by_their_id_nothing_is_removed() {
+    // from the start: the pair is synced as it was before
+    let w = World::new("noids");
+    w.ctl("no-uid-paths", "");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/b.txt"), "beta");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert!(w.log_text().contains("does not find items by their id: deletions, renames and moves are not synced"), "{}", w.log_text());
+    assert!(!w.state().join("links.json").exists());
+    // (tried once a day, not at every sync)
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(calls_since(&w, at), "filesystem size /my-files -j");
+    fs::remove_file(w.remote("Docs/a.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 0, "{outcome:?} {}", w.log_text());
+    assert!(w.local("Docs/a.txt").exists());
+
+    // ids stop working for a pair whose items are remembered: nothing is concluded from "not found"
+    let w = World::new("noids-later");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/b.txt"), "beta");
+    World::put(w.remote("Other/o.txt"), "omega");
+    settle(&w);
+    fs::remove_file(w.remote("Docs/b.txt")).unwrap();
+    w.ctl("no-uid-paths", "");
+    let outcome = w.run_one();
+    assert!(!outcome.ok && outcome.removed == 0 && outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert!(w.local("Docs/a.txt").exists() && w.local("Docs/b.txt").exists() && w.local("Other/o.txt").exists());
+    assert!(!w.root.join("trash/files").exists() && uploaded_files(&w).is_empty());
+    fs::remove_file(w.root.join("ctl/no-uid-paths")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.trashed("b.txt")), "beta");
+    both(&w);
+}
+
+#[test]
+fn a_local_folder_that_was_replaced_is_not_taken_for_an_emptied_one() {
+    let w = World::new("replaced");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/b.txt"), "beta");
+    World::put(w.remote("top.txt"), "top");
+    settle(&w);
+    let (local, away) = (w.root.join("local"), w.root.join("local-away"));
+
+    // the folder is gone and an empty one is in its place (a disk that is not connected)
+    fs::rename(&local, &away).unwrap();
+    fs::create_dir(&local).unwrap();
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(!outcome.ok && outcome.errors.iter().any(|e| e.contains("is empty, and it is not the folder that was synced before")), "{outcome:?}");
+    assert!(fs::read_dir(&local).unwrap().next().is_none(), "nothing is fetched into it");
+    assert_eq!(tree(&w.remote("")).len(), 4, "nothing is changed on Drive");
+    let calls = calls_since(&w, at);
+    assert!(!calls.contains("filesystem download") && !calls.contains("filesystem upload"), "{calls}");
+    // the folder is back: as if nothing had been
+    fs::remove_dir(&local).unwrap();
+    fs::rename(&away, &local).unwrap();
+    quiet_run(&w);
+
+    // A copy of the folder is in its place (brought back from a backup), and
+    // a file was deleted on Drive meanwhile. Nothing remembered holds for the
+    // copy: nothing is removed, and what is on both sides is not sent again.
+    fs::remove_file(w.remote("top.txt")).unwrap();
+    fs::rename(&local, &away).unwrap();
+    for (rel, text) in tree(&away) {
+        match rel.strip_suffix('/') {
+            Some(dir) => fs::create_dir_all(local.join(dir)).unwrap(),
+            None => World::put(local.join(&rel), &text),
+        }
+    }
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 0 && outcome.fetched == 0, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text().contains("the local folder is not the one that was synced before"), "{}", w.log_text());
+    assert_eq!(uploaded_files(&w), ["top.txt"], "only the file Drive does not have is new, as far as can be told");
+    both(&w);
+}
+
+#[test]
+fn folders_that_sync_one_way_or_have_it_switched_off_are_synced_as_before() {
+    for (tag, direction, on) in [("up", Direction::UploadOnly, true), ("down", Direction::DownloadOnly, true), ("off", Direction::Both, false)] {
+        let mut w = World::new(tag);
+        w.config.pairs[0].direction = direction;
+        w.config.sync_moves_and_deletions = on;
+        World::put(w.remote("Docs/a.txt"), "alpha");
+        World::put(w.local("Docs/mine.txt"), "mine");
+        assert!(w.run_one().ok, "{}", w.log_text());
+        World::tick();
+        assert!(w.run_one().ok, "{}", w.log_text());
+        let here = w.local("Docs/a.txt").exists();
+        fs::remove_file(w.remote("Docs/a.txt")).unwrap();
+        w.cli().trash("/my-files/Docs/mine.txt").ok();
+        let at = mark(&w);
+        let outcome = w.run_one();
+        assert!(outcome.ok && outcome.removed + outcome.renamed + outcome.held == 0, "{tag}: {outcome:?} {}", w.log_text());
+        assert!(!w.state().join("links.json").exists() && !w.state().join("held.json").exists() && !w.root.join("trash/files").exists(), "{tag}");
+        assert_eq!(w.local("Docs/a.txt").exists(), here, "{tag}");
+        assert!(w.local("Docs/mine.txt").exists(), "{tag}");
+        let calls = calls_since(&w, at);
+        assert!(!calls.contains("/trash") && !calls.contains("filesystem rename") && !calls.contains("filesystem move"), "{tag}: {calls}");
+        let outcome = w.preview();
+        assert!(outcome.ok, "{tag}: {outcome:?}");
+    }
+}
+
+#[test]
+fn switching_it_off_forgets_what_was_remembered_so_nothing_is_removed_because_of_it_later() {
+    for (tag, direction, on) in [("offon", Direction::Both, false), ("oneway", Direction::UploadOnly, true)] {
+        let mut w = World::new(tag);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            World::put(w.remote(&format!("Docs/{name}")), name);
+        }
+        settle(&w);
+        assert!(w.state().join("links.json").exists(), "{tag}");
+        World::tick();
+
+        // Switched off (or: the folder syncs one way now). Meanwhile a file
+        // is deleted on Drive, and a sync that was fetching another was killed.
+        w.config.pairs[0].direction = direction;
+        w.config.sync_moves_and_deletions = on;
+        fs::remove_file(w.remote("Docs/a.txt")).unwrap();
+        World::put(w.remote("Docs/big.bin"), "0123456789");
+        World::put(w.local("Docs/big.bin"), "01234");
+        fs::write(w.state().join("fetching.json"), r#"["Docs/big.bin","Docs/b.txt"]"#).unwrap();
+        fs::write(w.state().join("held-paths"), "Docs/c.txt\n").unwrap();
+        let outcome = w.run_one();
+        assert!(outcome.ok && outcome.removed + outcome.renamed + outcome.held == 0, "{tag}: {outcome:?} {}", w.log_text());
+        for name in ["links.json", "held.json", "held-paths", "held-decision.json", "fetching.json", "look-through-all"] {
+            assert!(!w.state().join(name).exists(), "{tag}: {name} is still there");
+        }
+        assert!(w.log_text().contains("what was remembered for them is forgotten"), "{tag}: {}", w.log_text());
+        assert!(w.local("Docs/a.txt").exists() && !w.root.join("trash/files").exists(), "{tag}");
+        // the cut-short file was set aside, and is never what Drive has
+        assert_eq!(World::read(w.remote("Docs/big.bin")), "0123456789", "{tag}");
+        assert_eq!(World::read(w.local("Docs/b.txt")), "b.txt", "{tag}");
+        let aside = tree(&w.state().join("quarantine"));
+        assert!(aside.iter().any(|(path, text)| path.ends_with("Docs/big.bin") && text == "01234"), "{tag}: {aside:?}");
+        // (forgotten once: the next sync says nothing more about it)
+        let said = w.log.lock().unwrap().len();
+        assert!(w.run_one().ok, "{tag}: {}", w.log_text());
+        assert!(!w.log.lock().unwrap()[said..].iter().any(|line| line.contains("forgotten")), "{tag}");
+
+        // Switched on again: every Drive folder is looked through once more,
+        // and the file that is here and not on Drive is asked about. It is
+        // neither removed nor sent again.
+        w.config.pairs[0].direction = Direction::Both;
+        w.config.sync_moves_and_deletions = true;
+        World::tick();
+        let outcome = w.run_one();
+        assert!(outcome.ok && outcome.removed == 0 && outcome.held == 1, "{tag}: {outcome:?} {}", w.log_text());
+        assert!(w.log_text().contains("looking through every Drive folder once"), "{tag}: {}", w.log_text());
+        let held: Vec<String> = links::undecided(&w.state()).into_iter().map(|item| item.path).collect();
+        assert_eq!(held, ["Docs/a.txt"], "{tag}");
+        assert!(w.local("Docs/a.txt").exists() && !w.remote("Docs/a.txt").exists() && !w.root.join("trash/files").exists(), "{tag}");
+        assert_eq!(World::read(w.local("Docs/big.bin")), "0123456789", "{tag}");
+        let outcome = w.run_one();
+        assert!(outcome.ok && outcome.removed == 0 && outcome.held == 1 && !w.remote("Docs/a.txt").exists(), "{tag}: {outcome:?} {}", w.log_text());
+    }
+}
+
+#[test]
+fn a_file_that_a_killed_sync_was_fetching_is_never_sent_cut_short() {
+    let w = World::new("killed");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    settle(&w);
+    World::tick();
+    // Drive has a new file. The sync that fetched it was killed half-way: a
+    // part of the file is here, and so is the list of what was being written.
+    World::put(w.remote("Docs/big.bin"), "0123456789");
+    World::put(w.local("Docs/big.bin"), "01234");
+    fs::write(w.state().join("fetching.json"), r#"["Docs/big.bin","Docs/a.txt","../outside.txt"]"#).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/big.bin")), "0123456789");
+    assert_eq!(World::read(w.remote("Docs/big.bin")), "0123456789");
+    assert_eq!(World::read(w.local("Docs/a.txt")), "alpha", "a file that is remembered as whole stays");
+    assert!(uploaded_files(&w).is_empty() && !w.state().join("fetching.json").exists(), "{:?}", uploaded_files(&w));
+    let aside = tree(&w.state().join("quarantine"));
+    assert!(aside.iter().any(|(path, text)| path.ends_with("Docs/big.bin") && text == "01234"), "{aside:?}");
+    quiet_run(&w);
+}
+
+#[test]
+fn a_dry_run_tells_what_a_sync_would_do_and_changes_nothing() {
+    let w = World::new("dryrun");
+    for (rel, text) in MOVES_TREE {
+        World::put(w.remote(rel), text);
+    }
+    World::put(w.remote("Docs/gone.txt"), "gone");
+    settle(&w);
+    World::tick();
+
+    // on Drive: a file deleted, one renamed, one new. Here: a file renamed, one new, one changed.
+    fs::remove_file(w.remote("Docs/gone.txt")).unwrap();
+    fs::rename(w.remote("Other/o.txt"), w.remote("Other/o-renamed.txt")).unwrap();
+    World::put(w.remote("Docs/new-on-drive.txt"), "n");
+    fs::rename(w.local("Folder/x.txt"), w.local("Folder/x-renamed.txt")).unwrap();
+    World::put(w.local("Docs/new-here.txt"), "h");
+    World::put(w.local("Docs/a.txt"), "alpha, edited");
+    engine::forget_seen(&w.state(), "default");
+    let state = |w: &World| {
+        let mut files = tree(&w.state());
+        files.retain(|path, _| path != "lock" && !path.ends_with(".log"));
+        files
+    };
+    let before = (tree(&w.local("")), tree(&w.remote("")), state(&w));
+    let at = mark(&w);
+    let said = w.log.lock().unwrap().len();
+    let outcome = w.preview();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    assert_eq!(before, (tree(&w.local("")), tree(&w.remote("")), state(&w)));
+    let calls = calls_since(&w, at);
+    for command in ["upload", "download", "rename", "move", "create-folder", "trash", "delete", "restore"] {
+        assert!(!calls.contains(&format!("filesystem {command}")), "{command}: {calls}");
+    }
+    let told = w.log.lock().unwrap()[said..].join("\n");
+    for line in [
+        "would be renamed on Drive as here: Folder/x.txt -> Folder/x-renamed.txt",
+        "rename here as on Drive: Other/o.txt -> Other/o-renamed.txt",
+        "fetch from Drive: Docs/new-on-drive.txt",
+        "move to the trash (deleted on Drive): Docs/gone.txt (1 file(s), each only if it did not change here)",
+        "it would then send 2 file(s) and 0 empty folder(s) to Drive",
+    ] {
+        assert!(told.contains(line), "{line}: {told}");
+    }
+    assert!(!told.contains("another name"), "{told}");
+
+    // the sync then does just that
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.renamed == 2 && outcome.removed == 1 && outcome.fetched == 1 && outcome.uploaded == 2, "{outcome:?} {}", w.log_text());
+    both(&w);
+    quiet_run(&w);
+    // ... and a dry run of a pair that is in step says so
+    let said = w.log.lock().unwrap().len();
+    assert!(w.preview().ok);
+    let told = w.log.lock().unwrap()[said..].join("\n");
+    assert!(told.contains("nothing to rename, move, remove or fetch") && told.contains("send 0 file(s)"), "{told}");
+}
+
+#[test]
+fn a_first_look_that_is_cut_short_goes_on_where_it_stopped() {
+    let mut w = World::new("resume");
+    w.config.parallel_checks = 1;
+    for rel in ["A/a.txt", "A/asub/a2.txt", "B/b.txt", "B/bsub/b2.txt", "C/c.txt"] {
+        World::put(w.remote(rel), rel);
+    }
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+    let (b, bsub, c) = (w.uid("B"), w.uid("B/bsub"), w.uid("C"));
+
+    // the session ends while the last of the folders is looked at
+    w.ctl("logout-at", "asub\n");
+    let outcome = w.run_one();
+    assert!(!outcome.ok && outcome.auth_expired, "{outcome:?} {}", w.log_text());
+    fs::remove_file(w.root.join("ctl/logout-at")).unwrap();
+
+    // the folders that were looked through are passed by
+    let at = mark(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.held + outcome.removed + outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    let calls = calls_since(&w, at);
+    for uid in [&b, &bsub, &c] {
+        assert!(!calls.contains(&format!("filesystem list /my-files/{uid} ")), "{calls}");
+    }
+    assert!(lists_by_id(&calls) <= 3, "A (it holds a folder that was not looked at) and A/asub: {calls}");
+    quiet_run(&w);
+}
+
+#[test]
+fn what_is_sent_while_drive_renames_the_folder_reaches_the_item_it_belongs_to() {
+    let w = World::new("uprace");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Other/o.txt"), "omega");
+    settle(&w);
+    let a = w.uid("Docs/a.txt");
+    World::tick();
+
+    // a changed file and a new one go up, and while they do, the folder gets another name on Drive
+    World::put(w.local("Docs/a.txt"), "alpha, edited");
+    World::put(w.local("Docs/n.txt"), "new");
+    w.ctl("slow", "2");
+    let at = mark(&w);
+    std::thread::scope(|s| {
+        let w = &w;
+        s.spawn(move || {
+            wait_for_call(w, at, "filesystem upload");
+            fs::rename(w.remote("Docs"), w.remote("Moved")).unwrap();
+        });
+        assert!(w.run_one().ok, "{}", w.log_text());
+    });
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    assert!(w.log_text().contains("renamed or moved on Drive while files were sent to them"), "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Moved/a.txt")), "alpha", "the upload made new items at the old place");
+
+    // the next sync gives the folder its new name here, and sends the change to the item it was made to
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.remote("Moved/a.txt")), "alpha, edited");
+    assert_eq!(w.uid("Moved/a.txt"), a);
+    assert_eq!(World::read(w.local("Moved/n.txt")), "new");
+    let all = both(&w);
+    assert_eq!(all["Docs/a.txt"], "alpha, edited", "what the upload made at the old place is a folder of its own: {all:?}");
+    no_copies_kept_apart(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    quiet_run(&w);
+}
+
+#[test]
+fn what_someone_else_adds_while_this_sync_uploads_is_fetched_by_the_next() {
+    let w = World::new("lrace");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    settle(&w);
+    World::tick();
+
+    World::put(w.local("Docs/mine.txt"), "mine");
+    w.ctl("slow", "2");
+    let at = mark(&w);
+    std::thread::scope(|s| {
+        let w = &w;
+        s.spawn(move || {
+            wait_for_call(w, at, "filesystem upload");
+            World::put(w.remote("Docs/theirs.txt"), "theirs");
+        });
+        assert!(w.run_one().ok, "{}", w.log_text());
+    });
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    assert_eq!(World::read(w.remote("Docs/mine.txt")), "mine");
+    assert!(!w.local("Docs/theirs.txt").exists());
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 1 && outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    both(&w);
+    quiet_run(&w);
+}
+
+#[test]
+fn a_fetch_that_breaks_off_leaves_no_half_file_and_no_edit_behind() {
+    let w = World::new("lbroken");
+    World::put(w.remote("Docs/report.txt"), "as on Drive");
+    settle(&w);
+    World::tick();
+
+    // Drive has a new file; fetching it breaks off half-way, and meanwhile the person edits a file that is on Drive
+    World::put(w.remote("Docs/big.bin"), "0123456789");
+    w.ctl("fail-download", "big.bin\n");
+    w.ctl("slow", "2");
+    let at = mark(&w);
+    std::thread::scope(|s| {
+        let w = &w;
+        s.spawn(move || {
+            wait_for_call(w, at, "filesystem download");
+            World::put(w.local("Docs/report.txt"), "edited meanwhile");
+        });
+        assert!(!w.run_one().ok);
+    });
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    assert_eq!(World::read(w.local("Docs/report.txt")), "edited meanwhile", "an edit is not a broken download: {}", w.log_text());
+    assert!(!w.local("Docs/big.bin").exists(), "the half-written file is set aside: {}", w.log_text());
+    assert!(!w.state().join("download-before").exists() && !w.state().join("fetching.json").exists());
+    assert!(uploaded_files(&w).is_empty(), "{:?}", uploaded_files(&w));
+
+    // the next sync fetches the file and sends the edit
+    w.ctl("fail-download", "");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 1 && outcome.uploaded == 1, "{outcome:?} {}", w.log_text());
+    assert_eq!(uploaded_files(&w), ["Docs/report.txt"]);
+    both(&w);
+    quiet_run(&w);
+}
+
+#[test]
+fn what_is_changed_here_while_files_are_fetched_goes_up_in_the_same_sync() {
+    let w = World::new("lduring");
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Docs/sub/b.txt"), "beta");
+    settle(&w);
+    World::tick();
+
+    World::put(w.remote("Docs/sub/theirs.txt"), "theirs");
+    World::put(w.remote("Docs/sub/also-theirs.txt"), "as it is on Drive");
+    w.ctl("slow", "2");
+    w.ctl("linger", "2");
+    let at = mark(&w);
+    std::thread::scope(|s| {
+        let w = &w;
+        s.spawn(move || {
+            wait_for_call(w, at, "filesystem download");
+            World::put(w.local("Docs/a.txt"), "alpha, edited meanwhile");
+            World::put(w.local("Docs/sub/mine.txt"), "mine");
+            fs::create_dir_all(w.local("Docs/made-here")).unwrap();
+            // (a file that was just fetched is changed before the download is over)
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !w.local("Docs/sub/also-theirs.txt").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            World::put(w.local("Docs/sub/also-theirs.txt"), "changed here right after it came");
+        });
+        assert!(w.run_one().ok, "{}", w.log_text());
+    });
+    fs::remove_file(w.root.join("ctl/slow")).unwrap();
+    fs::remove_file(w.root.join("ctl/linger")).unwrap();
+    assert_eq!(World::read(w.local("Docs/sub/theirs.txt")), "theirs");
+    // what the person did is on Drive after that same sync ...
+    assert_eq!(World::read(w.remote("Docs/a.txt")), "alpha, edited meanwhile", "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/sub/mine.txt")), "mine", "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Docs/sub/also-theirs.txt")), "changed here right after it came", "{}", w.log_text());
+    assert!(w.remote("Docs/made-here").is_dir(), "{}", w.log_text());
+    // ... and what came from Drive is not sent back
+    let sent = uploaded_files(&w);
+    assert!(!sent.iter().any(|f| f.ends_with("/theirs.txt") || f.ends_with("b.txt")), "{sent:?}");
+    both(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(uploaded_files(&w), sent, "nothing is sent twice");
+    quiet_run(&w);
+}
+
+/// Every file content that is somewhere: here, on Drive, in the trash here
+/// or in Drive's trash.
+fn everything(w: &World) -> std::collections::BTreeSet<String> {
+    let mut all = std::collections::BTreeSet::new();
+    for dir in [w.local(""), w.root.join("remote"), w.root.join("trash/files")] {
+        if dir.is_dir() {
+            all.extend(tree(&dir).into_iter().filter(|(path, _)| !path.ends_with('/')).map(|(_, text)| text));
+        }
+    }
+    all
+}
+
+#[test]
+fn an_item_that_drive_replaced_by_another_of_its_name() {
+    let w = World::new("replaceditem");
+    for (rel, text) in [
+        ("Docs/same.txt", "same"),
+        ("Docs/other.txt", "old content"),
+        ("Docs/edited.txt", "v1"),
+        ("Docs/was-file", "a file"),
+        ("Docs/was-folder/in.txt", "in the folder"),
+        ("Docs/stays.txt", "stays"),
+    ] {
+        World::put(w.remote(rel), text);
+    }
+    settle(&w);
+    let stays = (ino(w.local("Docs/stays.txt")), w.uid("Docs/stays.txt"));
+    World::tick();
+
+    // each is deleted on Drive, and another item gets its name
+    fs::remove_file(w.remote("Docs/same.txt")).unwrap();
+    World::put(w.remote("Docs/same.txt"), "same");
+    fs::remove_file(w.remote("Docs/other.txt")).unwrap();
+    World::put(w.remote("Docs/other.txt"), "new content");
+    fs::remove_file(w.remote("Docs/edited.txt")).unwrap();
+    World::put(w.remote("Docs/edited.txt"), "v2 on Drive");
+    World::put(w.local("Docs/edited.txt"), "v2 here");
+    fs::remove_file(w.remote("Docs/was-file")).unwrap();
+    World::put(w.remote("Docs/was-file/inner.txt"), "inner");
+    fs::remove_dir_all(w.remote("Docs/was-folder")).unwrap();
+    World::put(w.remote("Docs/was-folder"), "now a file");
+    let before = everything(&w);
+
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    let all = both(&w);
+    assert_eq!(all["Docs/same.txt"], "same");
+    assert_eq!(all["Docs/other.txt"], "new content");
+    assert_eq!(World::read(w.trashed("other.txt")), "old content");
+    assert_eq!(all["Docs/edited.txt"], "v2 on Drive");
+    let apart: Vec<(&String, &String)> = all.iter().filter(|(path, _)| path.contains("kept apart")).collect();
+    assert!(apart.len() == 1 && apart[0].0.starts_with("Docs/edited (kept apart ") && apart[0].1 == "v2 here", "{apart:?} {}", w.log_text());
+    assert_eq!(all["Docs/was-file/inner.txt"], "inner");
+    assert_eq!(World::read(w.trashed("was-file")), "a file");
+    assert_eq!(all["Docs/was-folder"], "now a file");
+    assert_eq!(World::read(w.trashed("was-folder/in.txt")), "in the folder");
+    assert_eq!((ino(w.local("Docs/stays.txt")), w.uid("Docs/stays.txt")), stays);
+    // nothing that was anywhere is nowhere now
+    let after = everything(&w);
+    assert!(before.is_subset(&after), "lost: {:?} {}", before.difference(&after).collect::<Vec<_>>(), w.log_text());
+    quiet_run(&w);
+}
+
+#[test]
+fn what_is_never_synced_is_never_touched() {
+    let mut w = World::new("neversynced");
+    w.config.pairs[0].exclude = vec!["*.iso".to_string(), "cache".to_string()];
+    World::put(w.remote("Docs/a.txt"), "alpha");
+    World::put(w.remote("Gone/g.txt"), "g");
+    World::put(w.remote("Gone/sub/h.txt"), "h");
+    World::put(w.remote("Whole/w.txt"), "w");
+    let kept = [
+        ("Docs/notes.tmp", "tmp"),
+        ("Docs/.directory", "[Desktop Entry]"),
+        ("Docs/big.iso", "iso"),
+        ("cache/c.bin", "c"),
+        ("Gone/.~lock.g.txt#", "lock"),
+        ("Gone/sub/part.iso", "iso2"),
+        ("Whole/.directory", "[Desktop Entry]"),
+    ];
+    for (rel, text) in kept {
+        World::put(w.local(rel), text);
+    }
+    std::os::unix::fs::symlink("a.txt", w.local("Docs/link")).unwrap();
+    settle(&w);
+    assert!(!w.state().join("held.json").exists() && uploaded_files(&w).is_empty(), "{:?} {}", uploaded_files(&w), w.log_text());
+    quiet_run(&w);
+
+    // Drive gets items with such names: they are not fetched
+    World::put(w.remote("Docs/x.tmp"), "x");
+    World::put(w.remote("Docs/y.iso"), "y");
+    World::put(w.remote("cache/z.txt"), "z");
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched == 0, "{outcome:?} {}", w.log_text());
+    assert!(!w.local("Docs/x.tmp").exists() && !w.local("Docs/y.iso").exists() && !w.local("cache/z.txt").exists());
+
+    // Drive deletes the folders and the file: what was synced goes, the rest stays where it is
+    w.cli().trash("/my-files/Gone").unwrap();
+    w.cli().trash("/my-files/Whole").unwrap();
+    fs::remove_file(w.remote("Docs/a.txt")).unwrap();
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.removed == 4 && outcome.held == 0, "{outcome:?} {}", w.log_text());
+    for (rel, text) in kept {
+        if !rel.starts_with("Whole/") {
+            assert_eq!(World::read(w.local(rel)), text, "{rel}");
+        }
+    }
+    assert!(fs::symlink_metadata(w.local("Docs/link")).is_ok());
+    assert_eq!(World::read(w.trashed("a.txt")), "alpha");
+    assert_eq!(World::read(w.trashed("g.txt")), "g");
+    assert_eq!(World::read(w.trashed("h.txt")), "h");
+    // (a folder with nothing but its view settings goes as one item, with them)
+    assert_eq!(World::read(w.trashed("Whole/w.txt")), "w");
+    assert!(!w.local("Whole").exists());
+    let in_trash = tree(&w.root.join("trash/files"));
+    assert!(in_trash.keys().all(|path| !path.ends_with(".iso") && !path.contains("lock") && !path.ends_with(".tmp")), "{in_trash:?}");
+    // none of it ever goes to Drive
+    for _ in 0..2 {
+        assert!(w.run_one().ok, "{}", w.log_text());
+    }
+    let there = tree(&w.root.join("remote"));
+    assert!(there.keys().all(|path| !path.ends_with("notes.tmp") && !path.ends_with("big.iso") && !path.ends_with("c.bin") && !path.contains("lock") && !path.ends_with("part.iso") && !path.ends_with("link")), "{there:?}");
+    assert!(uploaded_files(&w).is_empty(), "{:?}", uploaded_files(&w));
+    quiet_run(&w);
+}
+
+#[test]
+fn changes_on_both_sides_at_once_lose_nothing() {
+    let w = World::new("bothsides");
+    for rel in ["A/x.txt", "A/y.txt", "B/b.txt", "C/c.txt", "D/d.txt", "D/e.txt", "F/f1.txt", "F/f2.txt", "G/g.txt", "H/h.txt", "H/i.txt"] {
+        World::put(w.remote(rel), &format!("content of {rel}"));
+    }
+    settle(&w);
+    World::tick();
+
+    // Drive moves a file into a folder that is renamed here
+    fs::rename(w.remote("A/x.txt"), w.remote("B/x.txt")).unwrap();
+    fs::rename(w.local("B"), w.local("B2")).unwrap();
+    // both sides rename the same folder
+    fs::rename(w.remote("C"), w.remote("C-drive")).unwrap();
+    fs::rename(w.local("C"), w.local("C-here")).unwrap();
+    // Drive renames a file that is changed here
+    fs::rename(w.remote("D/d.txt"), w.remote("D/d2.txt")).unwrap();
+    World::put(w.local("D/d.txt"), "d, edited here");
+    // Drive trashes a folder; here one of its files was moved out of it
+    w.cli().trash("/my-files/F").unwrap();
+    fs::rename(w.local("F/f1.txt"), w.local("G/f1.txt")).unwrap();
+    // a file is deleted on both sides
+    fs::remove_file(w.remote("H/h.txt")).unwrap();
+    fs::remove_file(w.local("H/h.txt")).unwrap();
+    let mut before = everything(&w);
+    // (the file that was changed here: its older version is the one thing that is replaced)
+    assert!(before.remove("content of D/d.txt"));
+
+    engine::forget_seen(&w.state(), "default");
+    for _ in 0..3 {
+        let outcome = w.run_one();
+        assert!(outcome.ok && outcome.held == 0, "{outcome:?} {}", w.log_text());
+    }
+    let all = both(&w);
+    let after = everything(&w);
+    assert!(before.is_subset(&after), "lost: {:?} {}", before.difference(&after).collect::<Vec<_>>(), w.log_text());
+    assert_eq!(all["B2/x.txt"], "content of A/x.txt", "{all:?}");
+    assert!(!all.contains_key("A/x.txt") && !all.contains_key("B/"), "{all:?}");
+    assert_eq!(all["C-drive/c.txt"], "content of C/c.txt", "{all:?}");
+    assert!(!all.contains_key("C-here/") && !all.contains_key("C/"), "{all:?}");
+    assert_eq!(all["D/d2.txt"], "d, edited here", "{all:?} {}", w.log_text());
+    assert!(!all.contains_key("D/d.txt"), "{all:?}");
+    assert_eq!(all["G/f1.txt"], "content of F/f1.txt", "{all:?}");
+    assert_eq!(World::read(w.trashed("F/f2.txt")), "content of F/f2.txt", "{}", w.log_text());
+    assert!(!all.contains_key("F/"), "{all:?}");
+    assert!(!all.contains_key("H/h.txt") && all.contains_key("H/i.txt"), "{all:?}");
+    no_copies_kept_apart(&w);
+    quiet_run(&w);
 }
