@@ -286,24 +286,68 @@ fn column_label(text: &str, group: &gtk::SizeGroup, width: i32) -> gtk::Label {
     label
 }
 
-/// One synced file: direction, done mark, type icon, name | folder | size | when.
+/// The picture and the words for what a sync did with `item`.
+fn what_happened(item: &recent::Item) -> (&'static str, String) {
+    let here_or_there = |here: &str, there: &str| if item.uploaded { there.to_string() } else { here.to_string() };
+    match item.action {
+        recent::Action::Copied => (
+            if item.uploaded { icons::UPLOADED_ICON } else { icons::DOWNLOADED_ICON },
+            here_or_there("Downloaded from Proton Drive", "Uploaded to Proton Drive"),
+        ),
+        recent::Action::Renamed => {
+            let was = item.was.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            (icons::RENAMED_ICON, format!("{} (was: {was})", here_or_there("Renamed here, as on Proton Drive", "Renamed on Proton Drive, as here")))
+        }
+        recent::Action::Moved => {
+            let from = item.was.parent().map(paths::display_path).unwrap_or_default();
+            (icons::RENAMED_ICON, format!("{} (from: {from})", here_or_there("Moved here, as on Proton Drive", "Moved on Proton Drive, as here")))
+        }
+        recent::Action::Trashed => (icons::TRASHED_ICON, "Moved to the trash here: it is no longer on Proton Drive".to_string()),
+    }
+}
+
+/// One synced file: what happened, done mark, type icon, name | folder | size | when.
 fn file_row(item: &recent::Item, columns: &Columns) -> gtk::ListBoxRow {
     let line = gtk::Box::builder().spacing(8).margin_top(7).margin_bottom(7).margin_start(10).margin_end(10).build();
     let exists = item.path.exists();
-    let direction = gtk::Image::builder()
-        .icon_name(if item.uploaded { icons::UPLOADED_ICON } else { icons::DOWNLOADED_ICON })
-        .tooltip_text(if item.uploaded { "Uploaded to Proton Drive" } else { "Downloaded from Proton Drive" })
-        .css_classes(["dim-label"])
-        .build();
+    let (what_icon, what) = what_happened(item);
+    let direction = gtk::Image::builder().icon_name(what_icon).tooltip_text(&what).css_classes(["dim-label"]).build();
     let done = gtk::Image::builder().icon_name(icons::CHECK_ICON).tooltip_text("Synced").css_classes(["pd-ok"]).build();
-    let icon = gtk::Image::builder().gicon(&common::file_icon(&item.name())).pixel_size(20).build();
-    let name = gtk::Label::builder()
-        .label(item.name())
-        .xalign(0.0)
-        .hexpand(true)
-        .ellipsize(gtk::pango::EllipsizeMode::Middle)
-        .tooltip_text(if exists { paths::display_path(&item.path) } else { format!("{} (no longer here)", paths::display_path(&item.path)) })
-        .build();
+    let icon = if item.path.is_dir() {
+        gtk::Image::builder().icon_name("folder").pixel_size(20).build()
+    } else {
+        gtk::Image::builder().gicon(&common::file_icon(&item.name())).pixel_size(20).build()
+    };
+    let place = match item.action {
+        recent::Action::Copied if exists => paths::display_path(&item.path),
+        recent::Action::Trashed => format!("{}\n{what}", paths::display_path(&item.path)),
+        recent::Action::Copied => format!("{} (no longer here)", paths::display_path(&item.path)),
+        _ if exists => format!("{}\n{what}", paths::display_path(&item.path)),
+        _ => format!("{} (no longer here)\n{what}", paths::display_path(&item.path)),
+    };
+    // beside the name, in a few words: what it was called, where it came from, or where it went
+    let aside = match item.action {
+        recent::Action::Copied => String::new(),
+        recent::Action::Renamed => format!("was {}", item.was.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()),
+        recent::Action::Moved => {
+            let from = item.was.parent().and_then(|dir| dir.file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            format!("moved from {from}")
+        }
+        recent::Action::Trashed => "moved to the trash".to_string(),
+    };
+    let name = gtk::Label::builder().xalign(0.0).hexpand(true).tooltip_text(&place).build();
+    if aside.is_empty() {
+        name.set_label(&item.name());
+        name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    } else {
+        // (one label, cut at its end: the name is what stays when there is little room)
+        name.set_markup(&format!(
+            "{}   <span size=\"small\" alpha=\"60%\">{}</span>",
+            gtk::glib::markup_escape_text(&item.name()),
+            gtk::glib::markup_escape_text(&aside)
+        ));
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    }
     if !exists {
         name.add_css_class("dim-label");
     }
@@ -326,7 +370,9 @@ fn file_row(item: &recent::Item, columns: &Columns) -> gtk::ListBoxRow {
         .build();
     columns.folder.add_widget(&folder);
     folder.connect_clicked(move |_| common::open_path(&parent));
-    let size = column_label(&util::format_size(Some(item.size)), &columns.size, 80);
+    // (a folder, and what went to the trash, has no size to show)
+    let size_text = if item.action != recent::Action::Copied && item.size == 0 { String::new() } else { util::format_size(Some(item.size)) };
+    let size = column_label(&size_text, &columns.size, 80);
     let when = column_label(&common::ago(item.time), &columns.time, 120);
     when.set_tooltip_text(Some(&common::local_time(item.time)));
     for widget in [direction.upcast_ref::<gtk::Widget>(), done.upcast_ref(), icon.upcast_ref(), name.upcast_ref(), folder.upcast_ref(), size.upcast_ref(), when.upcast_ref()] {

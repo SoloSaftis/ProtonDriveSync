@@ -1,6 +1,7 @@
 //! Recently synced files (`recent.json` in the state folder), newest first,
-//! for the Activity page. Only the sync engine writes it, while it holds the
-//! run lock.
+//! for the Activity page: what was fetched and sent, and what was renamed,
+//! moved or put into the trash to follow the other side. Only the sync
+//! engine writes it, while it holds the run lock.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -14,18 +15,50 @@ use crate::util;
 /// How many files the list keeps.
 pub const RECENT_MAX: usize = 300;
 
+/// What a sync did with a file or folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// Fetched from Drive or sent to it.
+    #[default]
+    Copied,
+    /// Given another name on one side, as on the other.
+    Renamed,
+    /// Put into another folder on one side, as on the other.
+    Moved,
+    /// Moved to the trash here: it is no longer on Drive.
+    Trashed,
+}
+
+impl Action {
+    fn is_copied(&self) -> bool {
+        *self == Action::Copied
+    }
+}
+
+fn no_path(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Item {
-    /// The file on this computer.
+    /// The file (or, renamed, moved or trashed, the folder) on this
+    /// computer: where it is now, or where it was before it went to the trash.
     pub path: PathBuf,
     /// The file on Drive.
     pub remote: String,
-    /// Sent to Drive (true) or fetched from it (false).
+    /// The direction: to Drive (true: sent, or renamed there as here) or
+    /// from it (false: fetched, or renamed or trashed here as on Drive).
     pub uploaded: bool,
     pub size: u64,
     /// Unix time it was synced.
     pub time: i64,
+    #[serde(skip_serializing_if = "Action::is_copied")]
+    pub action: Action,
+    /// Renamed or moved: where it was before.
+    #[serde(skip_serializing_if = "no_path")]
+    pub was: PathBuf,
 }
 
 impl Item {
@@ -43,7 +76,9 @@ pub fn load(state_dir: &Path) -> Vec<Item> {
 }
 
 /// Puts `items` at the top of the list. A file synced again appears once, at
-/// its latest time.
+/// its latest time. What is listed under the place a renamed or moved item
+/// was at follows it: the item's own line is replaced, and the files in a
+/// folder are listed where they are now.
 pub fn record(state_dir: &Path, mut items: Vec<Item>) {
     if items.is_empty() {
         return;
@@ -51,7 +86,17 @@ pub fn record(state_dir: &Path, mut items: Vec<Item>) {
     items.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.path.cmp(&b.path)));
     items.dedup_by(|later, earlier| later.path == earlier.path);
     let mut list = load(state_dir);
-    list.retain(|old| !items.iter().any(|new| new.path == old.path));
+    for new in items.iter().filter(|new| !no_path(&new.was)) {
+        for old in &mut list {
+            if let Ok(below) = old.path.strip_prefix(&new.was) {
+                if !no_path(below) {
+                    old.remote = format!("{}/{}", new.remote.trim_end_matches('/'), below.to_string_lossy());
+                    old.path = new.path.join(below);
+                }
+            }
+        }
+    }
+    list.retain(|old| !items.iter().any(|new| new.path == old.path || (!no_path(&new.was) && new.was == old.path)));
     items.extend(list);
     items.truncate(RECENT_MAX);
     if let Ok(text) = serde_json::to_string(&items) {
@@ -110,7 +155,30 @@ mod tests {
     }
 
     fn item(path: &str, time: i64) -> Item {
-        Item { path: PathBuf::from(path), remote: format!("/my-files{path}"), uploaded: true, size: 1, time }
+        Item { path: PathBuf::from(path), remote: format!("/my-files{path}"), uploaded: true, size: 1, time, ..Item::default() }
+    }
+
+    #[test]
+    fn a_rename_replaces_the_line_and_takes_what_is_below_along() {
+        let dir = temp("renamed");
+        record(&dir, vec![item("/d/old.txt", 1), item("/d/sub/in.txt", 2), item("/other.txt", 3)]);
+        // a file gets another name: one line, under the new name
+        record(&dir, vec![Item { action: Action::Renamed, was: "/d/old.txt".into(), uploaded: false, ..item("/d/new.txt", 4) }]);
+        let list = load(&dir);
+        let paths: Vec<String> = list.iter().map(|i| i.path.display().to_string()).collect();
+        assert_eq!(paths, ["/d/new.txt", "/other.txt", "/d/sub/in.txt"]);
+        assert_eq!((list[0].action, list[0].was.clone(), list[0].uploaded), (Action::Renamed, PathBuf::from("/d/old.txt"), false));
+        // a folder is moved: the files listed in it are where they are now
+        record(&dir, vec![Item { action: Action::Moved, was: "/d".into(), size: 0, ..item("/e/d", 5) }]);
+        let list = load(&dir);
+        let paths: Vec<String> = list.iter().map(|i| i.path.display().to_string()).collect();
+        assert_eq!(paths, ["/e/d", "/e/d/new.txt", "/other.txt", "/e/d/sub/in.txt"]);
+        assert_eq!(list[3].remote, "/my-files/e/d/sub/in.txt");
+        // what is read back is what was written, and a list written before these fields is read as fetched and sent
+        assert_eq!(list[2].action, Action::Copied);
+        let old: Vec<Item> = serde_json::from_str(r#"[{"path":"/a","remote":"/my-files/a","uploaded":false,"size":3,"time":9}]"#).unwrap();
+        assert_eq!((old[0].action, old[0].was.clone()), (Action::Copied, PathBuf::new()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

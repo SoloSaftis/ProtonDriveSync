@@ -49,7 +49,9 @@ out like Proton Drive's Windows and macOS apps.
   entry in Places. They all follow one rule, so they never say different
   things. A folder only turns green once everything in it is really on Drive.
 - **Activity:** the files synced most recently, with a download or upload
-  arrow, folder, size and when; click a file to open it.
+  arrow, folder, size and when; click a file to open it. What a sync renamed,
+  moved or put into the trash to follow the other side is listed too, with
+  the name it had or the folder it came from.
 - **My files:** browse your Drive, with each item's sync state. Download,
   upload, new folder, rename, move to trash.
 - **Photos:** your photo timeline by day and your albums, with previews.

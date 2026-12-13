@@ -1829,6 +1829,14 @@ fn what_is_renamed_or_moved_here_is_renamed_or_moved_on_drive() {
     assert!(outcome.ok && outcome.renamed == 4 && outcome.fetched + outcome.uploaded + outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
     let calls = calls_since(&w, at);
     assert!(!calls.contains("filesystem download") && !calls.contains("filesystem upload"), "{calls}");
+    // the Activity list tells of each of them: what it was, and that it went to Drive
+    let listed = shown(&w);
+    assert!(listed.contains(&("Docs/a2.txt".into(), "renamed to Drive, was Docs/a.txt".into())), "{listed:?}");
+    assert!(listed.contains(&("Other/c.txt".into(), "moved to Drive, was Docs/sub/c.txt".into())), "{listed:?}");
+    assert!(listed.contains(&("Local name".into(), "renamed to Drive, was Folder".into())), "{listed:?}");
+    assert!(listed.contains(&("New/deep/b.txt".into(), "moved to Drive, was Docs/b.txt".into())), "{listed:?}");
+    // (the files fetched before are listed where they are now, each once)
+    assert!(listed.contains(&("Local name/x.txt".into(), "copied from Drive".into())) && !listed.iter().any(|(path, _)| path.starts_with("Folder/") || path == "Docs/a.txt"), "{listed:?}");
     // the very items on Drive, not new ones
     assert_eq!(w.uid("Docs/a2.txt"), id["Docs/a.txt"]);
     assert_eq!(w.uid("Other/c.txt"), id["Docs/sub/c.txt"]);
@@ -2642,6 +2650,21 @@ impl World {
     }
 }
 
+/// The Activity list (`recent.json`): each path in the synced folder with what happened to it.
+fn shown(w: &World) -> Vec<(String, String)> {
+    let top = w.local("");
+    pds_core::recent::load(&w.state())
+        .into_iter()
+        .map(|item| {
+            let rel = |path: &Path| path.strip_prefix(&top).unwrap_or(path).to_string_lossy().into_owned();
+            let action = format!("{:?}", item.action).to_lowercase();
+            let side = if item.uploaded { "to Drive" } else { "from Drive" };
+            let was = if item.was.as_os_str().is_empty() { String::new() } else { format!(", was {}", rel(&item.was)) };
+            (rel(&item.path), format!("{action} {side}{was}"))
+        })
+        .collect()
+}
+
 /// What a sync asks when nothing changed and the helper says so too.
 fn quiet_calls(since: &str) -> Vec<String> {
     let mut calls = vec![
@@ -2700,6 +2723,10 @@ fn what_the_change_stream_names_is_looked_at_and_nothing_else() {
     let outcome = w.quick_run();
     assert!(outcome.ok && outcome.renamed == 1 && outcome.fetched + outcome.uploaded + outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
     assert_eq!(ino(w.local("Docs/a-renamed.txt")), inode["Docs/a.txt"]);
+    // (and the Activity list says so, in place of the line of the file's download)
+    let listed = shown(&w);
+    assert_eq!(listed[0], ("Docs/a-renamed.txt".to_string(), "renamed from Drive, was Docs/a.txt".to_string()), "{listed:?}");
+    assert!(!listed.iter().any(|(path, _)| path == "Docs/a.txt"), "{listed:?}");
     let calls = calls_since(&w, at);
     assert!(calls.contains("events list --since e0 -j"), "{calls}");
     // one folder was listed: the one the item is in
@@ -2723,6 +2750,7 @@ fn what_the_change_stream_names_is_looked_at_and_nothing_else() {
     let outcome = w.quick_run();
     assert!(outcome.ok && outcome.renamed == 1 && outcome.fetched + outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
     assert_eq!(ino(w.local("Other/c.txt")), inode["Docs/sub/c.txt"]);
+    assert_eq!(shown(&w)[0], ("Other/c.txt".to_string(), "moved from Drive, was Docs/sub/c.txt".to_string()));
     let calls = calls_since(&w, at);
     assert_eq!(lists_by_id(&calls), 2, "{calls}");
     assert!(calls.contains(&format!("filesystem list /my-files/{sub} -j")) && calls.contains(&format!("filesystem list /my-files/{other} -j")), "{calls}");
@@ -2764,6 +2792,7 @@ fn what_the_change_stream_names_is_looked_at_and_nothing_else() {
     let outcome = w.quick_run();
     assert!(outcome.ok && outcome.removed == 1, "{outcome:?} {}", w.log_text());
     assert!(!w.local("Other/o.txt").exists() && w.trashed("o.txt").exists(), "{}", w.log_text());
+    assert_eq!(shown(&w)[0], ("Other/o.txt".to_string(), "trashed from Drive".to_string()));
     assert_eq!(w.position().as_deref(), Some("e4"));
 
     // 6: what the stream names outside the synced folder, or twice, costs nothing and breaks nothing

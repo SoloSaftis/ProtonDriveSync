@@ -1259,7 +1259,7 @@ impl PairRun<'_> {
         let items = found
             .into_iter()
             .take(recent::RECENT_MAX)
-            .map(|(path, size, time)| recent::Item { remote: self.remote_of(&path), path, uploaded: false, size, time })
+            .map(|(path, size, time)| recent::Item { remote: self.remote_of(&path), path, uploaded: false, size, time, ..Default::default() })
             .collect();
         recent::record(&self.engine.state_dir, items);
     }
@@ -1277,7 +1277,7 @@ impl PairRun<'_> {
             })
             .filter_map(|path| {
                 let md = fs::metadata(path).ok()?;
-                Some(recent::Item { path: path.clone(), remote: self.remote_of(path), uploaded: true, size: md.len(), time: now })
+                Some(recent::Item { path: path.clone(), remote: self.remote_of(path), uploaded: true, size: md.len(), time: now, ..Default::default() })
             })
             .collect();
         recent::record(&self.engine.state_dir, items);

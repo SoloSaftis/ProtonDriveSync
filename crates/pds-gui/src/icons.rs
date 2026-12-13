@@ -23,11 +23,16 @@ const EMBLEMS: [(&str, &str); 4] = [
 /// shows the same ones).
 pub const DOWNLOADED_ICON: &str = "protonsync-download-symbolic";
 pub const UPLOADED_ICON: &str = "protonsync-upload-symbolic";
+/// Renamed or moved, and moved to the trash, to follow the other side.
+pub const RENAMED_ICON: &str = "protonsync-rename-symbolic";
+pub const TRASHED_ICON: &str = "protonsync-trash-symbolic";
 /// The Help page's icon (themes differ a lot in theirs).
 pub const HELP_ICON: &str = "protonsync-help-symbolic";
 /// A check mark: some icon themes have no `emblem-ok-symbolic`.
 pub const CHECK_ICON: &str = "protonsync-check-symbolic";
-const ACTIONS: [(&str, &str); 4] = [
+const ACTIONS: [(&str, &str); 6] = [
+    (RENAMED_ICON, include_str!("../../../data/icons/actions/protonsync-rename-symbolic.svg")),
+    (TRASHED_ICON, include_str!("../../../data/icons/actions/protonsync-trash-symbolic.svg")),
     (CHECK_ICON, include_str!("../../../data/icons/actions/protonsync-check-symbolic.svg")),
     (HELP_ICON, include_str!("../../../data/icons/actions/protonsync-help-symbolic.svg")),
     (DOWNLOADED_ICON, include_str!("../../../data/icons/actions/protonsync-download-symbolic.svg")),

@@ -615,6 +615,33 @@ impl PairRun<'_> {
         }
     }
 
+    /// Lists on the Activity page what this pass did with an item other
+    /// than fetching or sending it. `to_drive`: carried over to Drive
+    /// (else: done here, as on Drive). `was`: where it was before.
+    fn acted(&self, action: recent::Action, to_drive: bool, path: &str, was: Option<&str>) {
+        let abs = self.local_of(path);
+        let size = match action {
+            recent::Action::Trashed => 0,
+            _ => Local::at(&abs).filter(|here| !here.dir).map_or(0, |here| here.size),
+        };
+        let item = recent::Item {
+            remote: self.remote_of(&abs),
+            path: abs,
+            uploaded: to_drive,
+            size,
+            time: now_secs(),
+            action,
+            was: was.map(|was| self.local_of(was)).unwrap_or_default(),
+        };
+        recent::record(&self.engine.state_dir, vec![item]);
+    }
+
+    /// Renamed (the same folder) or moved.
+    fn placed(&self, to_drive: bool, from: &str, to: &str) {
+        let action = if links::parent_of(from) == links::parent_of(to) { recent::Action::Renamed } else { recent::Action::Moved };
+        self.acted(action, to_drive, to, Some(from));
+    }
+
     fn notes_done(&mut self) {
         for (kind, count) in std::mem::take(&mut self.changes.notes) {
             if count > LOG_LINES {
@@ -1118,6 +1145,7 @@ impl PairRun<'_> {
                             scan.entries.remove(&item.path);
                             self.changes.trashed += 1;
                             self.note("removed", format!("moved to the trash (no longer on Drive): {}", item.path));
+                            self.acted(recent::Action::Trashed, false, &item.path, None);
                             // a folder that was only here and is empty now goes as well
                             let mut dir = links::parent_of(&item.path).to_string();
                             while !dir.is_empty() && links.get(&dir).is_none() && fs::remove_dir(self.local_of(&dir)).is_ok() {
@@ -1320,6 +1348,7 @@ impl PairRun<'_> {
         if rekey(links) {
             self.changes.renamed_on_drive += 1;
             self.note("renamed on Drive", format!("renamed on Drive as here: {old} -> {new}"));
+            self.placed(true, old, new);
         }
         // (a move changes the totals of both folders; they are read again)
         links.forget_totals(links::parent_of(old));
@@ -2224,6 +2253,7 @@ impl PairRun<'_> {
                 // (what was put aside is told about under the name it had)
                 let was = placing.parked.iter().find(|parked| parked.at == from).map_or(from.as_str(), |parked| parked.was.as_str());
                 self.note("renamed here", format!("renamed here as on Drive: {was} -> {to}"));
+                self.placed(false, was, &to);
             }
             // not here (it is fetched to its new place): only what is remembered moves
             None => {
@@ -2432,6 +2462,7 @@ impl PairRun<'_> {
                     links.forget(path);
                     self.changes.trashed += 1;
                     self.note("removed", format!("moved to the trash ({how}): {path}"));
+                    self.acted(recent::Action::Trashed, false, path, None);
                 }
                 Err(err) => {
                     self.error(format!("could not move {path} to the trash: {err}"));
@@ -2477,6 +2508,7 @@ impl PairRun<'_> {
                     links.forget(path);
                     self.changes.trashed += inside.files.len();
                     self.note("removed", format!("moved to the trash ({how}): {path}, with {} file(s)", inside.files.len()));
+                    self.acted(recent::Action::Trashed, false, path, None);
                     true
                 }
                 Err(err) => {
@@ -2629,7 +2661,7 @@ impl PairRun<'_> {
                             links.insert(&to, Node::file_in_step(&item.uid, &here, item.rev));
                             self.outcome.fetched += 1;
                             self.fetched.insert(path.clone());
-                            got.push(recent::Item { remote: self.remote_of(&path), path, uploaded: false, size: here.size, time: now_secs() });
+                            got.push(recent::Item { remote: self.remote_of(&path), path, uploaded: false, size: here.size, time: now_secs(), ..Default::default() });
                         }
                         // All of it came, and it is not the listed version: the
                         // person changed it already, or Drive has a newer one.
@@ -2637,7 +2669,7 @@ impl PairRun<'_> {
                         Some((here, false)) if result.is_ok() => {
                             links.insert(&to, Node::file_waiting(&item.uid, &here));
                             self.outcome.fetched += 1;
-                            got.push(recent::Item { remote: self.remote_of(&path), path, uploaded: false, size: here.size, time: now_secs() });
+                            got.push(recent::Item { remote: self.remote_of(&path), path, uploaded: false, size: here.size, time: now_secs(), ..Default::default() });
                         }
                         // cut short: never sent to Drive in place of the whole file
                         Some(_) => {

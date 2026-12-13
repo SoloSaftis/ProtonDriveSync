@@ -356,9 +356,14 @@ fn follow_drive(helper: &Helper, tx: &mpsc::Sender<Signal>, stop: &AtomicBool, c
             log("the events helper no longer sees the Drive folder: changes on Drive are found by the timer's syncs");
             return;
         }
-        // (ended with the watcher: nothing to say, nothing to start again)
-        if stop.load(Ordering::SeqCst) {
-            return;
+        // Ended with the watcher (a stop of the service reaches both at the
+        // same moment, and the watcher notices its own a little later):
+        // nothing to say, nothing to start again.
+        for _ in 0..15 {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
         // a helper that ran for a while and then stopped starts over with the short wait
         if started.elapsed() > Duration::from_secs(600) {
