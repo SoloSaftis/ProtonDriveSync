@@ -72,6 +72,38 @@ out like Proton Drive's Windows and macOS apps.
 <img src="assets/screenshots/account.png" alt="The Account page: signed in, storage used and the plan's size" width="410">
 </div>
 
+## What's new
+
+December 2026:
+
+- **Changes are synced at once.** A small background program, the watcher,
+  starts a sync a few seconds after you save, rename, move or delete
+  something in a synced folder. With the new, optional events helper, what
+  changes on Proton Drive (from your phone, the web, another computer) is
+  synced within about a minute, where it took up to an hour before. See
+  [Changes at once](#changes-at-once); the helper is step 4 of
+  [Install](#4-optional-changes-on-drive-at-once).
+- **New commands and settings for it:** `proton-drive-sync events` (status,
+  on, off, sign-in, sign-out), and **Settings → Changes at once** in the
+  window. `proton-drive-sync status` says whether syncing at once is on.
+- **Activity lists renames, moves and deletions.** What a sync renamed, moved
+  or put into the trash to follow the other side is listed with the files it
+  fetched and sent, with the name it had or the folder it came from.
+- **No waiting for lists.** A synced folder in My files, the photo timeline
+  and Shared with me show at once, as they were last known, and are checked
+  with Drive behind the page. A folder deep down in My files is read in one
+  request, where it took one for every folder on the way.
+- **Plasma's title bar on KDE.** The window has the desktop's own title bar
+  on KDE Plasma, and its own elsewhere; **Settings → Window → Title bar**
+  chooses.
+- **One state everywhere, also in Places.** The synced folder's entry in
+  Dolphin's Places follows the same rule as the window, the tray and the
+  emblems, so it no longer shows another state than they do.
+
+To get all of this, [update](#update). The watcher is turned on with the
+background sync; the events helper is only used once you build it, turn it on
+and sign it in.
+
 ## Install
 
 You need a 64-bit Linux with **GTK 4.14** and **libadwaita 1.6** or newer:
@@ -139,8 +171,10 @@ sudo apt install git cargo rustc gcc pkg-config libgtk-4-dev libadwaita-1-dev py
 sudo apt install g++ qt6-base-dev qt6-base-dev-tools libkf6kio-dev
 ```
 
-Rust 1.85 or newer is needed. If `cargo --version` shows an older one, get
-the current Rust from [rustup.rs](https://rustup.rs) instead.
+Rust 1.92 or newer is needed (the GTK packages this app is built with ask
+for it). The Rust that comes with a distribution can be older, on Debian and
+Ubuntu for example: if `cargo --version` shows less than 1.92, get the
+current Rust from [rustup.rs](https://rustup.rs) instead.
 
 ### 3. Build and install
 
@@ -171,7 +205,7 @@ synced within about a minute. See [Changes at once](#changes-at-once) for
 what the helper is before you decide.
 
 ```sh
-helper/build.sh                     # needs git, curl and unzip; downloads about 1 GB, takes a few minutes
+helper/build.sh                     # needs git, curl, unzip and sha256sum; downloads about 1 GB, takes a few minutes
 scripts/install.sh                  # installs the helper with the rest
 proton-drive-sync events on
 proton-drive-sync events sign-in    # in your browser, on Proton's page
@@ -182,8 +216,9 @@ window. The helper is for 64-bit Intel and AMD computers.
 
 ## First start
 
-1. **Sign in.** The window shows **Sign in to Proton**; click it and sign in
-   on Proton's web page in your browser (the CLI only signs in that way).
+1. **Sign in.** The window shows **Sign in** (to continue to Proton Drive);
+   click the button and sign in on Proton's web page in your browser (the
+   CLI only signs in that way).
    The app goes on by itself when you are done. A link is shown too, if you
    would rather sign in on another device.
 2. **Your folder.** By default your whole Drive (**My files**) is synced with
@@ -202,17 +237,18 @@ window. The helper is for 64-bit Intel and AMD computers.
 |---|---|
 | **Activity** | See what was synced and whether all is well. **Sync now**, **Pause sync** / **Resume sync**. Answer when files that are no longer on Drive wait for your decision. |
 | **My computer** | The folders you sync: add, change (direction, names to skip), stop syncing. Recent sync runs. |
-| **My files** | Browse Drive; download, upload, new folder, rename, move to trash. |
-| **Photos** | Your photo timeline and albums; download and upload photos. |
-| **Shared with me** | Files others share with you, and invitations. |
+| **My files** | Browse Drive; download, upload, new folder, rename, move to trash. A folder you sync shows at once, with each item's sync state. |
+| **Photos** | Your photo timeline and albums; download and upload photos. The days show at once; a day's previews are made as you open it. |
+| **Shared with me** | Files others share with you, and invitations to accept or decline. The list shows at once. |
 | **Trash** | Restore, delete permanently, empty the trash. |
 | **Settings** | How often to sync, syncing at once when something changes (and the events helper: turn on, sign in, turn off), notifications, tray icon at login, renames, moves and deletions (on or off, and how many files go to the trash without asking), the window's title bar, where downloads go, the CLI. |
 | **Help** | Proton's guides, the log folder, and diagnostic info to copy into a bug report. |
 | **Your account** (bottom of the sidebar) | A menu with **Account and storage** (who is signed in, storage used, type your plan's size, sign out), **About**, Open Drive in the browser, Sign out and Quit. |
 
 **The tray icon** shows the state as a badge on the icon (a green check when
-everything is synced) and has Sync now, Pause syncing and Quit. Closing the
-window keeps the app in the tray. **Quit** pauses syncing until you open the
+everything is synced). Its menu opens the window or the synced folder, and
+has Sync now, Pause syncing (Resume syncing while paused) and Quit. Closing
+the window keeps the app in the tray. **Quit** pauses syncing until you open the
 app again and click **Resume sync**.
 
 **The states** (in the window, the tray, and in Dolphin on KDE):
@@ -243,7 +279,9 @@ file and folder in it (with the plugin), and on its entry in **Places** if you h
 The window has Plasma's own title bar there, with your window buttons where
 you have them and the app's icon and name, like your other windows. Elsewhere
 it has its own, as GNOME apps do. **Settings → Window → Title bar** chooses
-between the two on any desktop.
+between the two on any desktop. The change shows when the window is opened
+again; a button there does that, and syncing goes on meanwhile.
+
 **On GNOME**, Files (Nautilus) has no way for other apps to add emblems, so
 the state is shown in the window and the tray. The tray icon on GNOME needs
 the
@@ -316,8 +354,9 @@ changes, so you do not wait for the hourly one:
   is off, asleep or offline is told at the next sync.
 
 A sync started this way is a quick one: it leaves the daily (or weekly)
-round through the folders, and the comparison of Drive's numbers, to the
-regular syncs, which go on as before. When many changes come in a row the
+round through the folders to the regular syncs, which go on as before. When
+the events helper has told where the changes are, it leaves the comparison of
+Drive's numbers to them as well. When many changes come in a row the
 watcher waits a little longer between syncs, so it never runs one after the
 other without end. While syncing is paused it starts nothing.
 
@@ -442,7 +481,9 @@ scripts/install.sh
 ```
 
 Your folders, settings and login are kept. If a sync is running, the
-installer asks you to pause it first.
+installer asks you to pause it first. If you use the events helper, run
+`helper/build.sh` before `scripts/install.sh` when an update changed
+something in `helper/`; its sign-in is kept.
 
 ## Uninstall
 
@@ -479,6 +520,15 @@ seconds until the sync starts. A change on Proton Drive: within about a
 minute with the [events helper](#changes-at-once), and at the next regular
 sync (every hour, or **Sync now**) without it. `proton-drive-sync status`
 says which of the two is in use ("Sync at once when something changes").
+
+**A list says "checking Proton Drive…", or changes a moment after it
+opened.** My files, Photos and Shared with me show what was last known right
+away and ask Drive behind it; until the answer is there, the bottom of the
+page (in Photos: the top) says so. Then what differs is put right: a new
+file appears, a deleted one goes, times are filled in. In My files, a
+folder you sync is known from the last sync; other folders show at once the
+second time you open them. If Drive cannot be reached, the list stays and
+says "as last known". **Refresh** (the round arrow) reads the page anew.
 
 **The events helper is "not signed in" or "does not answer".** Its session
 is separate from the CLI's and can end on its own. Sign it in again under
@@ -567,9 +617,12 @@ only to Proton's servers. It keeps its settings in
 `~/.config/proton-drive-sync` and its state (the sync log, recent files,
 storage measurement, and the lists it shows before Drive answers: your photo
 timeline and what is shared with you, forgotten when you sign out) in
-`~/.local/state/proton-drive-sync`. Your Proton login
-is kept by Proton's CLI, not by this app; the helper's own session is kept in
-your system keyring.
+`~/.local/state/proton-drive-sync`. The photos of a day or album you open
+on the Photos page are downloaded to `~/.cache/proton-drive-sync` to make
+their previews: the previews are kept, the downloaded photos up to 2 GB (the
+oldest are removed first). Your Proton login is kept by Proton's CLI, not
+by this app; the helper's own session is kept in your system keyring, and its
+cache and log in folders named `proton-drive-sync-events`.
 
 ## For developers
 
@@ -585,7 +638,7 @@ scripts/screenshots.sh           # the pictures in assets/screenshots, from made
 ```
 crates/pds-status    status rules shared by the engine, the window and the plugin
 crates/pds-overlay   C interface to pds-status, for the Dolphin plugin
-crates/pds-core      the sync engine, the CLI wrapper, settings, history, desktop integration
+crates/pds-core      the sync engine, the watcher, the CLI wrapper, settings, history, desktop integration
 crates/pds-cli       the proton-drive-sync command
 crates/pds-gui       the window and the tray icon (GTK 4, libadwaita)
 plugin/dolphin       the Dolphin emblem plugin (a thin C++ shell, as KDE requires)
