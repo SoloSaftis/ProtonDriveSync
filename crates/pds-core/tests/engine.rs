@@ -2608,3 +2608,270 @@ fn changes_on_both_sides_at_once_lose_nothing() {
     no_copies_kept_apart(&w);
     quiet_run(&w);
 }
+
+// ---------------------------------------------------------------------------
+// Drive's change stream (the events helper tells which items changed)
+// ---------------------------------------------------------------------------
+
+use pds_core::events;
+
+impl World {
+    /// Names the events helper in the settings (the stand-in plays it too).
+    fn with_events(&mut self) {
+        self.config.events_path = self.root.join("proton-drive").display().to_string();
+    }
+
+    /// What the helper answers from now on when it is asked from a
+    /// position: where the stream is, and the items that changed, each as
+    /// (kind, the item's id, the id of the folder it is in).
+    fn tell(&self, latest: &str, changed: &[(&str, &str, &str)]) {
+        let events: Vec<serde_json::Value> =
+            changed.iter().map(|(kind, node, parent)| serde_json::json!({"type": kind, "nodeUid": node, "parentNodeUid": parent, "eventId": latest})).collect();
+        self.ctl("events", &serde_json::json!({"latestEventId": latest, "events": events}).to_string());
+    }
+
+    /// The position in the stream the pair remembers.
+    fn position(&self) -> Option<String> {
+        events::Position::load(&self.state()).map(|at| at.id)
+    }
+
+    /// A run started because something changed (see `events::QUICK_FILE`).
+    fn quick_run(&self) -> engine::PairOutcome {
+        fs::write(self.state().join(events::QUICK_FILE), "").unwrap();
+        self.run_one()
+    }
+}
+
+/// What a sync asks when nothing changed and the helper says so too.
+fn quiet_calls(since: &str) -> Vec<String> {
+    let mut calls = vec![
+        format!("events list --since {since} -j"),
+        "filesystem info /my-files -j".to_string(),
+        "filesystem list /trash -j".to_string(),
+        "filesystem size /my-files -j".to_string(),
+    ];
+    calls.sort_unstable();
+    calls
+}
+
+fn sorted_calls(w: &World, at: usize) -> Vec<String> {
+    let calls = calls_since(w, at);
+    let mut lines: Vec<String> = calls.lines().map(str::to_string).collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// A settled pair that reads the change stream, after every folder was
+/// looked at once more: from here on only what the stream names is.
+fn settle_with_events(w: &mut World) {
+    settle(w);
+    w.with_events();
+    // the first sync with the helper only learns where the stream is
+    let at = mark(w);
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    assert!(sorted_calls(w, at).contains(&"events list -j".to_string()), "{}", calls_since(w, at));
+    assert_eq!(w.position().as_deref(), Some("e0"), "{}", w.log_text());
+    assert!(w.log_text().contains("Drive's change stream is read from now on"), "{}", w.log_text());
+    // what changed on Drive before that is not told: each folder is looked at once more
+    let at = mark(w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert!(lists_by_id(&calls_since(w, at)) >= 1, "{}", calls_since(w, at));
+    let at = mark(w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(sorted_calls(w, at), quiet_calls("e0"), "{}", w.log_text());
+}
+
+#[test]
+fn what_the_change_stream_names_is_looked_at_and_nothing_else() {
+    let mut w = World::new("events");
+    for (rel, text) in MOVES_TREE {
+        World::put(w.remote(rel), text);
+    }
+    settle_with_events(&mut w);
+    let inode: BTreeMap<&str, u64> = MOVES_TREE.iter().map(|(rel, _)| (*rel, ino(w.local(rel)))).collect();
+    let (docs, sub, other) = (w.uid("Docs"), w.uid("Docs/sub"), w.uid("Other"));
+
+    // 1: a rename on Drive changes no total. Without the stream it is found within a day; with it, at once
+    let a = w.uid("Docs/a.txt");
+    fs::rename(w.remote("Docs/a.txt"), w.remote("Docs/a-renamed.txt")).unwrap();
+    w.tell("e1", &[("node_updated", &a, &docs)]);
+    let at = mark(&w);
+    let outcome = w.quick_run();
+    assert!(outcome.ok && outcome.renamed == 1 && outcome.fetched + outcome.uploaded + outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(ino(w.local("Docs/a-renamed.txt")), inode["Docs/a.txt"]);
+    let calls = calls_since(&w, at);
+    assert!(calls.contains("events list --since e0 -j"), "{calls}");
+    // one folder was listed: the one the item is in
+    assert_eq!(lists_by_id(&calls), 1, "{calls}");
+    assert!(calls.contains(&format!("filesystem list /my-files/{docs} -j")), "{calls}");
+    assert_eq!(w.position().as_deref(), Some("e1"));
+    assert!(w.log_text().contains("Drive tells of 1 change(s), in 1 folder(s) here"), "{}", w.log_text());
+    both(&w);
+
+    // 2: nothing new: the stream is asked from where it was, and Drive is not looked at
+    let at = mark(&w);
+    w.tell("e1", &[]);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(sorted_calls(&w, at), quiet_calls("e1"), "{}", w.log_text());
+
+    // 3: a move: the folder the item is in now, and the one it was in, are looked at
+    let c = w.uid("Docs/sub/c.txt");
+    fs::rename(w.remote("Docs/sub/c.txt"), w.remote("Other/c.txt")).unwrap();
+    w.tell("e2", &[("node_updated", &c, &other)]);
+    let at = mark(&w);
+    let outcome = w.quick_run();
+    assert!(outcome.ok && outcome.renamed == 1 && outcome.fetched + outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(ino(w.local("Other/c.txt")), inode["Docs/sub/c.txt"]);
+    let calls = calls_since(&w, at);
+    assert_eq!(lists_by_id(&calls), 2, "{calls}");
+    assert!(calls.contains(&format!("filesystem list /my-files/{sub} -j")) && calls.contains(&format!("filesystem list /my-files/{other} -j")), "{calls}");
+    assert_eq!(w.position().as_deref(), Some("e2"));
+    both(&w);
+
+    // 4: a new folder with a file in it: the folder it was made in is named; what is in a new folder is looked at with it
+    World::put(w.remote("Docs/fresh/n.txt"), "new");
+    let (fresh, n) = (w.uid("Docs/fresh"), w.uid("Docs/fresh/n.txt"));
+    w.tell("e3", &[("node_created", &fresh, &docs), ("node_created", &n, &fresh)]);
+    let at = mark(&w);
+    let outcome = w.quick_run();
+    assert!(outcome.ok && outcome.fetched == 1 && outcome.renamed + outcome.removed + outcome.held == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(World::read(w.local("Docs/fresh/n.txt")), "new");
+    assert_eq!(w.position().as_deref(), Some("e3"));
+    // Drive's totals changed with it. A quick run that is told where does not go through the Drive folder for that
+    let calls = calls_since(&w, at);
+    assert_eq!(lists_by_id(&calls), 2, "{calls}");
+    assert!(calls.contains(&format!("filesystem list /my-files/{docs} -j")) && calls.contains(&format!("filesystem list /my-files/{fresh} -j")), "{calls}");
+    assert!(!calls.contains("filesystem size /my-files/uid~"), "{calls}");
+    // the next regular run compares the totals: it goes into the folders the quick runs worked in, and into no other
+    let folder = w.uid("Folder");
+    let at = mark(&w);
+    w.tell("e3", &[]);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.fetched + outcome.renamed + outcome.removed + outcome.held + outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    let calls = calls_since(&w, at);
+    assert!(calls.contains(&format!("filesystem size /my-files/{folder} -j")) && !calls.contains(&format!("filesystem list /my-files/{folder} -j")), "{calls}");
+    assert!(calls.contains(&format!("filesystem list /my-files/{docs} -j")), "{calls}");
+    // and after it a run with nothing new asks as little as before
+    let at = mark(&w);
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(sorted_calls(&w, at), quiet_calls("e3"), "{}", w.log_text());
+
+    // 5: an item put into Drive's trash: its folder is named, and it goes to the trash here
+    let o = w.uid("Other/o.txt");
+    w.cli().trash("/my-files/Other/o.txt").unwrap();
+    w.tell("e4", &[("node_updated", &o, &other)]);
+    let outcome = w.quick_run();
+    assert!(outcome.ok && outcome.removed == 1, "{outcome:?} {}", w.log_text());
+    assert!(!w.local("Other/o.txt").exists() && w.trashed("o.txt").exists(), "{}", w.log_text());
+    assert_eq!(w.position().as_deref(), Some("e4"));
+
+    // 6: what the stream names outside the synced folder, or twice, costs nothing and breaks nothing
+    w.tell("e5", &[("node_updated", "uid~elsewhere==", "uid~nowhere=="), ("node_deleted", "uid~gone==", ""), ("node_updated", &o, &other)]);
+    let at = mark(&w);
+    let outcome = w.quick_run();
+    assert!(outcome.ok && outcome.fetched + outcome.renamed + outcome.removed + outcome.held + outcome.uploaded == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(lists_by_id(&calls_since(&w, at)), 1, "{}", calls_since(&w, at));
+    assert_eq!(w.position().as_deref(), Some("e5"));
+    both(&w);
+}
+
+#[test]
+fn the_position_moves_on_only_when_the_named_folders_were_looked_at() {
+    let mut w = World::new("eventskeep");
+    for (rel, text) in MOVES_TREE {
+        World::put(w.remote(rel), text);
+    }
+    settle_with_events(&mut w);
+    let (docs, a) = (w.uid("Docs"), w.uid("Docs/a.txt"));
+    fs::rename(w.remote("Docs/a.txt"), w.remote("Docs/a-renamed.txt")).unwrap();
+    w.tell("e1", &[("node_updated", &a, &docs)]);
+
+    // the folder cannot be listed: the sync fails, and the stream stays where it was
+    w.ctl("fail-list", "Docs\n");
+    let outcome = w.quick_run();
+    assert!(!outcome.ok && outcome.renamed == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(w.position().as_deref(), Some("e0"), "{}", w.log_text());
+    assert!(w.local("Docs/a.txt").exists());
+
+    // a dry run tells what the stream names, and remembers nothing
+    w.ctl("fail-list", "");
+    let before = w.log_text().len();
+    let outcome = w.preview();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text()[before..].contains("a-renamed.txt"), "{}", &w.log_text()[before..]);
+    assert_eq!(w.position().as_deref(), Some("e0"));
+    assert!(w.local("Docs/a.txt").exists());
+
+    // the next sync is told again
+    let at = mark(&w);
+    let outcome = w.quick_run();
+    assert!(outcome.ok && outcome.renamed == 1, "{outcome:?} {}", w.log_text());
+    assert!(calls_since(&w, at).contains("events list --since e0 -j"), "{}", calls_since(&w, at));
+    assert_eq!(w.position().as_deref(), Some("e1"));
+    both(&w);
+}
+
+#[test]
+fn when_drive_no_longer_tells_every_folder_is_looked_at_once_more() {
+    let mut w = World::new("eventsrefresh");
+    for (rel, text) in MOVES_TREE {
+        World::put(w.remote(rel), text);
+    }
+    settle_with_events(&mut w);
+    // renamed on Drive while the stream was out of reach
+    fs::rename(w.remote("Folder/x.txt"), w.remote("Folder/x2.txt")).unwrap();
+    w.ctl("events", &serde_json::json!({"latestEventId": "e9", "refresh": true, "events": []}).to_string());
+    let at = mark(&w);
+    let outcome = w.quick_run();
+    assert!(outcome.ok && outcome.renamed == 0, "{outcome:?} {}", w.log_text());
+    assert_eq!(lists_by_id(&calls_since(&w, at)), 0, "a quick run leaves the regular looks to the timer's runs: {}", calls_since(&w, at));
+    assert_eq!(w.position().as_deref(), Some("e9"));
+    assert!(w.log_text().contains("Drive no longer tells what changed since the last sync"), "{}", w.log_text());
+    // the timer's next run looks at the folders again and finds it
+    w.tell("e9", &[]);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.renamed == 1, "{outcome:?} {}", w.log_text());
+    both(&w);
+    let at = mark(&w);
+    assert!(w.run_one().ok);
+    assert_eq!(sorted_calls(&w, at), quiet_calls("e9"), "{}", w.log_text());
+}
+
+#[test]
+fn a_helper_that_cannot_answer_changes_nothing() {
+    let mut w = World::new("eventsoff");
+    for (rel, text) in MOVES_TREE {
+        World::put(w.remote(rel), text);
+    }
+    settle(&w);
+    w.with_events();
+    // not signed in: the sync goes on as without the helper, and says so
+    w.ctl("events-signed-out", "");
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text().contains("the events helper is not signed in"), "{}", w.log_text());
+    assert_eq!(w.position(), None);
+    fs::remove_file(w.root.join("ctl/events-signed-out")).unwrap();
+    // it fails: the same
+    w.ctl("events-broken", "");
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text().contains("Drive's change stream could not be read"), "{}", w.log_text());
+    assert_eq!(w.position(), None);
+    fs::remove_file(w.root.join("ctl/events-broken")).unwrap();
+    // it is signed in to another account: its stream is not about this Drive folder
+    w.ctl("events", &serde_json::json!({"scope": "other", "latestEventId": "x1", "events": []}).to_string());
+    let outcome = w.run_one();
+    assert!(outcome.ok, "{outcome:?} {}", w.log_text());
+    assert!(w.log_text().contains("does not see this Drive folder"), "{}", w.log_text());
+    assert_eq!(w.position(), None);
+    // without the helper, what was renamed on Drive is still found by the daily look
+    fs::rename(w.remote("Docs/a.txt"), w.remote("Docs/a-renamed.txt")).unwrap();
+    age_looks(&w);
+    let outcome = w.run_one();
+    assert!(outcome.ok && outcome.renamed == 1, "{outcome:?} {}", w.log_text());
+    // a file that names no helper is not a setting for one
+    w.config.events_path = w.root.join("no-such-program").display().to_string();
+    quiet_run(&w);
+}

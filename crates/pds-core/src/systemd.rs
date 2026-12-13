@@ -10,6 +10,8 @@ use crate::paths;
 
 pub const SERVICE: &str = "proton-drive-sync.service";
 pub const TIMER: &str = "proton-drive-sync.timer";
+/// Starts a sync when something changes (see [`crate::watch`]).
+pub const WATCH_SERVICE: &str = "proton-drive-sync-watch.service";
 /// The tray program of the original setup; replaced by the GUI's own tray icon.
 pub const LEGACY_TRAY_SERVICE: &str = "proton-drive-tray.service";
 
@@ -41,6 +43,25 @@ pub fn service_unit(exe: &Path) -> String {
          SuccessExitStatus={stopped}\n\
          Nice=10\n\
          IOSchedulingClass=idle\n"
+    )
+}
+
+pub fn watch_unit(exe: &Path) -> String {
+    let exe = quote(exe);
+    format!(
+        "[Unit]\n\
+         Description=Start a Proton Drive sync when something changes\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         ExecStart={exe} watch\n\
+         Restart=on-failure\n\
+         RestartSec=30\n\
+         Nice=10\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
     )
 }
 
@@ -108,6 +129,11 @@ pub fn service_running() -> bool {
     state == "active" || state == "activating"
 }
 
+/// The watcher is running.
+pub fn watch_running() -> bool {
+    matches!(systemctl(&["is-active", WATCH_SERVICE]).as_deref(), Ok("active"))
+}
+
 fn unit_path(name: &str) -> PathBuf {
     paths::systemd_user_dir().join(name)
 }
@@ -130,16 +156,22 @@ fn write_if_changed(path: &Path, text: &str) -> io::Result<()> {
 pub fn install_units(exe: &Path, interval_minutes: u32) -> Result<(), String> {
     write_if_changed(&unit_path(SERVICE), &service_unit(exe)).map_err(|e| e.to_string())?;
     write_if_changed(&unit_path(TIMER), &timer_unit(interval_minutes)).map_err(|e| e.to_string())?;
+    write_if_changed(&unit_path(WATCH_SERVICE), &watch_unit(exe)).map_err(|e| e.to_string())?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", TIMER])?;
     // a changed interval only takes effect when the timer is restarted
-    systemctl(&["restart", TIMER]).map(drop)
+    systemctl(&["restart", TIMER])?;
+    // (restarted, so that a new version of the program takes over)
+    systemctl(&["enable", WATCH_SERVICE])?;
+    systemctl(&["restart", WATCH_SERVICE]).map(drop)
 }
 
-/// Turns the timer off and removes both units. A run in progress is not stopped.
+/// Turns the timer and the watcher off and removes the units. A run in
+/// progress is not stopped.
 pub fn remove_units() -> Result<(), String> {
     let _ = systemctl(&["disable", "--now", TIMER]);
-    for name in [TIMER, SERVICE] {
+    let _ = systemctl(&["disable", "--now", WATCH_SERVICE]);
+    for name in [TIMER, WATCH_SERVICE, SERVICE] {
         match fs::remove_file(unit_path(name)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -196,6 +228,9 @@ mod tests {
         assert!(!service.contains("[Install]"), "the service is started by the timer only");
         let timer = timer_unit(45);
         assert!(timer.contains("\nOnUnitInactiveSec=45min\n") && timer.contains("WantedBy=timers.target"));
+        let watch = watch_unit(Path::new("/home/me/.local/bin/proton-drive-sync"));
+        assert!(watch.contains("\nExecStart=/home/me/.local/bin/proton-drive-sync watch\n") && watch.contains("Restart=on-failure"));
+        assert!(watch.contains("WantedBy=default.target"), "the watcher starts at login");
         let entry = autostart_entry(Path::new("/opt/pds gui"));
         assert!(entry.contains("\nExec=\"/opt/pds gui\" --background\n"));
     }

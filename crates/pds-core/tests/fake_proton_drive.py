@@ -28,6 +28,12 @@ FAKE_CTL holds switches:
                                  to skip thumbnails (-t)
   no-uid-paths    (file exists)  an item cannot be reached by its id
   stale-totals    (file exists)  `filesystem size` answers what it answered before
+  events          (JSON)         what `events list` (the events helper, played by
+                                 this script too) answers when asked from a
+                                 position: latestEventId, events, refresh, removed
+  events-signed-out (file exists) the events helper has no login
+  watch           (lines)        what `events watch` prints, each line as it is added
+  events-broken   (file exists)  the events helper fails
   calls           (appended)     one line per invocation
   uploaded        (appended)     each file an upload sent, relative to the staging folder
 """
@@ -314,6 +320,42 @@ def main(argv):
             os.remove(os.path.join(CTL, "not-logged-in"))
         except OSError:
             pass
+        return 0
+    if argv[:2] == ["events", "watch"]:
+        # prints the lines that are added to the `watch` switch, until it is stopped
+        if os.path.exists(os.path.join(CTL, "events-signed-out")):
+            print("You need to login first")
+            return 1
+        import time
+        seen = 0
+        while True:
+            lines = ctl_lines("watch")
+            for line in lines[seen:]:
+                print(line, flush=True)
+            seen = len(lines)
+            time.sleep(0.2)
+    if argv[:2] == ["events", "list"]:
+        # the events helper: another program in real life, with a login of its own
+        if os.path.exists(os.path.join(CTL, "events-signed-out")):
+            print("You need to login first")
+            return 1
+        if os.path.exists(os.path.join(CTL, "events-broken")):
+            print("Error: fetch failed", file=sys.stderr)
+            return 1
+        since = argv[argv.index("--since") + 1] if "--since" in argv else None
+        try:
+            with open(os.path.join(CTL, "events")) as f:
+                told = json.load(f)
+        except OSError:
+            told = {}
+        print(json.dumps({
+            "scope": told.get("scope", "uid"),
+            "latestEventId": told.get("latestEventId", since or "e0"),
+            "refresh": bool(told.get("refresh")) and since is not None,
+            "removed": bool(told.get("removed")),
+            # (without a position the helper only tells where the stream is)
+            "events": told.get("events", []) if since else [],
+        }))
         return 0
     if os.path.exists(os.path.join(CTL, "not-logged-in")):
         print("Error: You need to login first")

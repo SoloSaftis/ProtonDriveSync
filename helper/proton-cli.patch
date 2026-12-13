@@ -1,0 +1,103 @@
+diff --git a/cli/scripts/build-cli.mjs b/cli/scripts/build-cli.mjs
+index 7024ec9..4e58126 100644
+--- a/cli/scripts/build-cli.mjs
++++ b/cli/scripts/build-cli.mjs
+@@ -71,6 +71,9 @@ const args = [
+     `SDK_VERSION=${JSON.stringify(`js@${getVersion('js')}`)}`,
+     '--define',
+     `SENTRY_DSN=${JSON.stringify(process.env.SENTRY_DSN)}`,
++    // The name of this build's data folders and secret-store entry (src/identity.ts).
++    '--define',
++    `HELPER_NAME=${JSON.stringify(process.env.HELPER_NAME || '')}`,
+     entry,
+     `--outfile=${outfile}`,
+ ];
+diff --git a/cli/src/cli/version.ts b/cli/src/cli/version.ts
+index cc033e1..0bed9fb 100644
+--- a/cli/src/cli/version.ts
++++ b/cli/src/cli/version.ts
+@@ -12,8 +12,19 @@ interface VersionManifest {
+ }
+ 
+ export async function printVersions(initOptions: InitConfig): Promise<void> {
+-    console.log(`Proton Drive CLI ${initOptions.appVersion}`);
++    // Only Proton's own builds are named `cli-drive`.
++    const official = initOptions.appVersion.startsWith('cli-drive');
++    if (official) {
++        console.log(`Proton Drive CLI ${initOptions.appVersion}`);
++    } else {
++        console.log(`Events helper ${initOptions.appVersion}`);
++        console.log("A third-party build from the source of Proton's Drive CLI, not officially supported by Proton.");
++    }
+     console.log(`Proton Drive SDK ${initOptions.sdkVersion}`);
++    // The version list on Proton's site is about Proton's own CLI, not this build.
++    if (!official) {
++        return;
++    }
+ 
+     const currentVersion = extractSemver(initOptions.appVersion);
+     if (!currentVersion) {
+diff --git a/cli/src/commands/auth/commandAuthLogin.ts b/cli/src/commands/auth/commandAuthLogin.ts
+index 84adb1e..5847926 100644
+--- a/cli/src/commands/auth/commandAuthLogin.ts
++++ b/cli/src/commands/auth/commandAuthLogin.ts
+@@ -22,6 +22,7 @@ export class CommandAuthLogin implements Command {
+             if (json) {
+                 console.log(sanitizeTerminalText(JSON.stringify({ signInUrl })));
+             } else {
++                console.log('This is a third-party application not officially supported by Proton.');
+                 console.log(
+                     'Sign in in your browser. Keep the terminal open. Waiting for authentication to complete...',
+                 );
+diff --git a/cli/src/commands/registry.ts b/cli/src/commands/registry.ts
+index 7eecc26..5d5b5ed 100644
+--- a/cli/src/commands/registry.ts
++++ b/cli/src/commands/registry.ts
+@@ -1,6 +1,8 @@
+ import { applyDefaultCliOptions } from '../cli';
+ import { CommandAuthLogin } from './auth/commandAuthLogin';
+ import { CommandAuthLogout } from './auth/commandAuthLogout';
++import { CommandEventsList } from './events/commandEventsList';
++import { CommandEventsWatch } from './events/commandEventsWatch';
+ import { CommandFileSystemCopy } from './fileSystem/commandFileSystemCopy';
+ import { CommandFileSystemCreateFolder } from './fileSystem/commandFileSystemCreateFolder';
+ import { CommandFileSystemDelete } from './fileSystem/commandFileSystemDelete';
+@@ -75,6 +77,10 @@ export const COMMANDS = applyDefaultCliOptions([
+     new CommandPhotoUpload(),
+     new CommandPhotoDownload(),
+ 
++    // Change stream (not in Proton's CLI: added for the events helper)
++    new CommandEventsList(),
++    new CommandEventsWatch(),
++
+     // Takeout commands
+     new CommandTakeoutRun(),
+ ]);
+diff --git a/cli/src/config.ts b/cli/src/config.ts
+index 22745ab..99d10a4 100644
+--- a/cli/src/config.ts
++++ b/cli/src/config.ts
+@@ -4,7 +4,10 @@ import path from 'node:path';
+ import { type SearchServiceProvider, ValidationError } from '@protontech/drive-sdk';
+ import { LogLevel } from '@protontech/drive-sdk/telemetry';
+ 
+-const APP_DIR_NAME = 'proton-drive-cli';
++import { DATA_NAME } from './identity';
++
++// Not Proton's CLI: its own folders, so it never shares cache, events or locks with the official CLI.
++const APP_DIR_NAME = DATA_NAME;
+ 
+ export enum CredentialsStoreType {
+     Keychain = 'keychain',
+diff --git a/cli/src/credentials/constants.ts b/cli/src/credentials/constants.ts
+index c5e8458..fa6717a 100644
+--- a/cli/src/credentials/constants.ts
++++ b/cli/src/credentials/constants.ts
+@@ -1,3 +1,6 @@
+-export const CREDENTIALS_SERVICE = 'ch.proton.drive/drive-sdk-cli';
++import { DATA_NAME } from '../identity';
++
++// Not Proton's CLI: its own entry, so a login here never replaces the login of the official CLI.
++export const CREDENTIALS_SERVICE = DATA_NAME;
+ export const CREDENTIALS_NAME = 'auth-session';
+ export const PASS_CREDENTIALS_PATH = `${CREDENTIALS_SERVICE}/${CREDENTIALS_NAME}`;

@@ -13,6 +13,7 @@ can see it. It is kept current when that changes.
 | Dolphin plugin | `plugin/dolphin/` | Essentially all of it |
 | Tests | the `#[cfg(test)]` modules, `crates/pds-core/tests/`, `scripts/stability.sh` | Essentially all of it |
 | Install and helper scripts | `scripts/` | Essentially all of it |
+| Events helper | `helper/` | The two commands, their test, the patch to Proton's CLI source and the build script: essentially all of it. Proton's own source, which the build downloads, is Proton's |
 | Documentation | `README.md`, this file | Essentially all of it |
 | Desktop entry, style sheet, status emblems and action icons | `data/` | All of it |
 | App icon | `data/icons/apps/` | All of it: a blue folder with a cloud, drawn for this project (not Proton's logo). The sizes there and the tray and status pictures are renders of it (`scripts/make-status-icons.py`) |
@@ -21,6 +22,8 @@ can see it. It is kept current when that changes.
 Parts are ported from VoxHash's
 [proton-drive-desktop](https://github.com/VoxHash/proton-drive-desktop)
 (MIT), as listed in `THIRD-PARTY.md`; the port was made by the assistant.
+The events helper is built from Proton's Drive SDK and CLI source (MIT), also
+listed there.
 
 ## What a person does
 

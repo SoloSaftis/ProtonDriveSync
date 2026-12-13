@@ -111,6 +111,14 @@ pub struct Config {
     /// ways). Off: as before, nothing is ever renamed, moved or removed, and
     /// a file that is on one side only is copied to the other.
     pub sync_moves_and_deletions: bool,
+    /// Path of the events helper (see [`crate::events`]), which tells what
+    /// changed on Drive within seconds; empty = not used, and a sync finds
+    /// changes by looking at Drive as before.
+    pub events_path: String,
+    /// Start a sync as soon as something changes in a synced folder here
+    /// or, with the events helper, on Drive (see [`crate::watch`]). Off:
+    /// only the timer starts syncs.
+    pub watch: bool,
     /// Where files removed by a sync go instead of the desktop's trash (not
     /// a setting: the tests use it).
     #[serde(skip)]
@@ -130,6 +138,8 @@ impl Default for Config {
             parallel_checks: PARALLEL_CHECKS_DEFAULT,
             removal_limit: REMOVAL_LIMIT_DEFAULT,
             sync_moves_and_deletions: true,
+            events_path: String::new(),
+            watch: true,
             trash_home: None,
         }
     }
@@ -190,6 +200,7 @@ impl Config {
             n => n.clamp(INTERVAL_MINUTES_MIN, INTERVAL_MINUTES_MAX),
         };
         self.cli_path = self.cli_path.trim().to_string();
+        self.events_path = self.events_path.trim().to_string();
         self.parallel_checks = match self.parallel_checks {
             0 => PARALLEL_CHECKS_DEFAULT,
             n => n.min(PARALLEL_CHECKS_MAX),

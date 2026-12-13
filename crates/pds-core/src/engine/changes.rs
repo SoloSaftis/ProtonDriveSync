@@ -57,12 +57,12 @@ use serde_json::Value;
 
 use super::{
     file_ids, in_parallel, load_before, read_ids, read_totals, retry, write_ids, write_pending, Filter, PairOutcome, PairRun, Pending, Round,
-    BEFORE_FILE, FULL_WALK_SECS, HEARTBEAT, LOOKING_FOR_CHANGES, SEEN_FILE,
+    BEFORE_FILE, EVENTS_WALK_SECS, FULL_WALK_SECS, HEARTBEAT, LOOKING_FOR_CHANGES, SEEN_FILE,
 };
 use crate::cli::{self, Cancel, Cli, CliError, CliResult, Totals};
 use crate::links::{self, Decision, HeldItem, Links, Local, Node, Remote, Scan};
 use crate::util::{self, now_secs};
-use crate::{recent, trash};
+use crate::{events, recent, trash};
 
 /// Drive's trash, as the CLI addresses it.
 const TRASH: &str = "/trash";
@@ -84,6 +84,10 @@ const LEARN_MAX: usize = 200;
 /// runs, but at least [`ROTATION_MIN`] are looked at in one.
 const ROTATION_PARTS: usize = 12;
 const ROTATION_MIN: usize = 100;
+/// With Drive's change stream in force that look is a safety net, and the
+/// folders are looked at once a week: spread over this many runs, a regular
+/// run stays short.
+const EVENTS_ROTATION_PARTS: usize = 84;
 /// With files waiting to be sent in (and below) more Drive folders than
 /// this, every Drive folder is looked through before the upload, rather
 /// than these one by one.
@@ -417,6 +421,24 @@ fn arrived(path: &Path, item: &Fetch, finished: bool) -> Option<(Local, bool)> {
     // (changed while it was read: not what was read)
     let after = Local::at(path).filter(|here| !here.dir)?;
     Some((after, same && after == before))
+}
+
+/// What Drive's change stream ([`events`]) told a run.
+struct Told {
+    /// Where the stream is now: remembered once every folder it named was
+    /// looked at.
+    position: events::Position,
+    /// The position is the one remembered: nothing to write.
+    same: bool,
+    /// The folders in which something changed: where they are here, and
+    /// their ids.
+    folders: Vec<(String, String)>,
+    /// What changed before `position` is not told (the stream is read for
+    /// the first time, or Drive no longer keeps that far back): every
+    /// folder is looked at once more, when its turn comes.
+    behind: bool,
+    /// When the stream was asked (Unix seconds).
+    at: i64,
 }
 
 /// What a run found to do.
@@ -779,14 +801,25 @@ impl PairRun<'_> {
         // What left Drive's trash since the last sync without being deleted
         // for good was put back: the folder it was in is looked at. (Putting
         // back changes no total, like a rename.)
-        let back: Vec<String> = match &in_trash {
+        // what Drive's change stream names: those folders are looked at
+        let told = self.drive_events(&links)?;
+        let mut back: Vec<String> = match &in_trash {
             Some(now) => links.trash.iter().filter(|(uid, _)| !now.contains_key(*uid)).filter_map(|(_, parent)| links.path_of(parent).map(str::to_string)).collect(),
             None => Vec::new(),
         };
 
         let now = now_secs();
         let full = self.state.join(links::FULL_LOOK_FILE).exists();
-        let jobs = self.jobs(&links, &scan, root_now, full, now, &back);
+        if let Some(told) = &told {
+            back.extend(told.folders.iter().map(|(path, _)| path.clone()));
+        }
+        // (with the stream telling what changes, the regular look at each folder is a safety net only)
+        let walk = if told.is_some() { EVENTS_WALK_SECS } else { FULL_WALK_SECS };
+        // A quick run (the watcher asked for it) looks only where something
+        // is known to have changed. With the stream telling where that is on
+        // Drive, Drive's totals are left to the regular runs to compare.
+        let told_where = told.as_ref().is_some_and(|told| !told.behind);
+        let jobs = self.jobs(&links, &scan, root_now, full, now, &back, walk, !engine.quick, !(engine.quick && told_where));
         let first_time = links.root_seen == 0;
         let expected = if first_time || full { scan.entries.values().filter(|here| here.dir).count() + 1 } else { 0 };
         let (seen, broke_off) = self.look(&links, &scan, jobs, &folder, expected);
@@ -826,7 +859,14 @@ impl PairRun<'_> {
                 links.trash.iter().filter(|(uid, parent)| !now.contains_key(*uid) && links.path_of(parent).is_some() && !looked(parent)).map(|(uid, parent)| (uid.clone(), parent.clone())).collect();
             links.trash = now.into_iter().filter(|(_, parent)| links.path_of(parent).is_some()).chain(waiting).collect();
         }
+        let position = told.and_then(|told| self.dealt_with(&mut links, &seen, &plan, told, full));
         self.save_links(&links)?;
+        if let Some(position) = position {
+            // (after what was remembered: a position that is not written is only asked from again)
+            if let Err(e) = position.save(&self.state) {
+                self.log(&format!("  could not note where Drive's change stream is: {e}"));
+            }
+        }
         // (what the older passes remembered about the Drive folders is out of date from here on)
         let _ = fs::remove_file(self.state.join(SEEN_FILE));
         self.sum_up(&links, first_time);
@@ -1327,8 +1367,76 @@ impl PairRun<'_> {
         }
     }
 
-    /// The Drive folders this run looks at.
-    fn jobs(&self, links: &Links, scan: &Scan, root_now: Option<Totals>, full: bool, now: i64, back: &[String]) -> Vec<Job> {
+    /// Asks the events helper what changed on Drive since the last sync
+    /// that dealt with it. `None` when the stream is not used or cannot be
+    /// read now: Drive is then looked at as without it.
+    fn drive_events(&mut self, links: &Links) -> CliResult<Option<Told>> {
+        let engine = self.engine;
+        let Some(helper) = engine.events else { return Ok(None) };
+        let at = now_secs();
+        // (a position in another tree is one of another account)
+        let known = events::Position::load(&self.state).filter(|known| events::in_scope(&links.root_uid, &known.scope));
+        let batch = helper.list(known.as_ref().map(|known| known.id.as_str()));
+        if engine.cancel.is_cancelled() {
+            return Err(CliError::Cancelled);
+        }
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(CliError::NotLoggedIn) => {
+                self.log("  the events helper is not signed in: what changed on Drive is found by looking at Drive, as without it");
+                return Ok(None);
+            }
+            Err(err) => {
+                self.log(&format!("  Drive's change stream could not be read ({}); Drive is looked at as without it", short(&err)));
+                return Ok(None);
+            }
+        };
+        if batch.removed || !events::in_scope(&links.root_uid, &batch.scope) {
+            self.log("  the events helper does not see this Drive folder (is it signed in to another account?); Drive is looked at as without it");
+            if !engine.dry_run {
+                events::Position::forget(&self.state);
+            }
+            return Ok(None);
+        }
+        let behind = known.is_none() || batch.refresh;
+        let folders: Vec<(String, String)> = if behind { Vec::new() } else { batch.folders(links).into_iter().map(|path| (Self::folder_id(links, &path), path)).map(|(uid, path)| (path, uid)).collect() };
+        if known.is_none() {
+            self.log("  Drive's change stream is read from now on: what changes on Drive is told at once. Every Drive folder is looked at once more, a part of them in each of the next syncs");
+        } else if batch.refresh {
+            self.log("  Drive no longer tells what changed since the last sync: every Drive folder is looked at once more, a part of them in each of the next syncs");
+        } else if !batch.events.is_empty() {
+            self.log(&format!("  Drive tells of {} change(s), in {} folder(s) here", batch.events.len(), folders.len()));
+        }
+        let same = known.as_ref().is_some_and(|known| known.id == batch.latest && known.scope == batch.scope);
+        Ok(Some(Told { position: events::Position { scope: batch.scope, id: batch.latest }, same, folders, behind, at }))
+    }
+
+    /// After the look at Drive and what followed from it: the position in
+    /// the change stream to remember now, if every folder the stream named
+    /// was looked at and nothing in it is left open. Otherwise the next
+    /// sync is told about the same changes again.
+    fn dealt_with(&mut self, links: &mut Links, seen: &Seen, plan: &Plan, told: Told, full: bool) -> Option<events::Position> {
+        let whole = full && seen.failed.is_empty() && plan.trouble.is_empty();
+        let looked = |(path, uid): &(String, String)| {
+            !seen.failed.contains(path) && !plan.trouble.contains(uid) && (seen.folders.contains_key(uid) || seen.gone.iter().any(|(gone, _)| gone == uid))
+        };
+        if !whole && !told.folders.iter().all(looked) {
+            self.log("  not every folder Drive named could be looked at: the next sync asks about them again");
+            return None;
+        }
+        if told.behind {
+            // (what was looked at after the stream was asked is as the stream will tell from here on)
+            links.age_looks(told.at - EVENTS_WALK_SECS, told.at);
+        }
+        (!told.same).then_some(told.position)
+    }
+
+    /// The Drive folders this run looks at. `walk`: after how many seconds
+    /// a folder is looked at again whatever Drive's totals say; `rotate`:
+    /// whether this run takes its part of those folders; `totals`: whether
+    /// it goes through the Drive folder when Drive's totals changed.
+    #[allow(clippy::too_many_arguments)]
+    fn jobs(&self, links: &Links, scan: &Scan, root_now: Option<Totals>, full: bool, now: i64, back: &[String], walk: i64, rotate: bool, totals: bool) -> Vec<Job> {
         let root = |reach| Job { uid: links.root_uid.clone(), path: String::new(), reach, ask: false, unless: None };
         if full {
             return vec![root(Reach::All)];
@@ -1339,7 +1447,7 @@ impl PairRun<'_> {
             *known = (*known).max(reach);
         };
         // the whole Drive folder, if something was added to it or taken from it
-        if root_now.is_none() || root_now != links.root_tot || links.root_seen == 0 {
+        if links.root_seen == 0 || (totals && (root_now.is_none() || root_now != links.root_tot)) {
             want("", Reach::Changed);
         }
         for (path, node) in &links.nodes {
@@ -1352,7 +1460,7 @@ impl PairRun<'_> {
                 want(links::parent_of(path), Reach::One);
             }
         }
-        // the folders something may have been put back into from Drive's trash
+        // the folders something may have been put back into from Drive's trash, and those Drive's change stream named
         for path in back {
             want(path, Reach::One);
         }
@@ -1400,17 +1508,20 @@ impl PairRun<'_> {
             }
         }
         // a part of the folders that were not looked at for a day: a rename or a move only shows in a look
-        let mut old: Vec<(i64, &str)> = links
-            .folders()
-            .filter_map(|path| {
-                let seen = links.seen(path);
-                (seen != 0 && (now - seen >= FULL_WALK_SECS || seen > now)).then_some((seen, path))
-            })
-            .collect();
-        old.sort_unstable();
-        let most = links.folders().count().div_ceil(ROTATION_PARTS).max(ROTATION_MIN);
-        for (_, path) in old.into_iter().take(most) {
-            want(path, Reach::One);
+        if rotate {
+            let mut old: Vec<(i64, &str)> = links
+                .folders()
+                .filter_map(|path| {
+                    let seen = links.seen(path);
+                    (seen != 0 && (now - seen >= walk || seen > now)).then_some((seen, path))
+                })
+                .collect();
+            old.sort_unstable();
+            let parts = if walk == EVENTS_WALK_SECS { EVENTS_ROTATION_PARTS } else { ROTATION_PARTS };
+            let most = links.folders().count().div_ceil(parts).max(ROTATION_MIN);
+            for (_, path) in old.into_iter().take(most) {
+                want(path, Reach::One);
+            }
         }
         wanted
             .into_iter()

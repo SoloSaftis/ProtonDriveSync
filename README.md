@@ -18,9 +18,10 @@ Drive Sync puts a window, a tray icon and automatic syncing around it, laid
 out like Proton Drive's Windows and macOS apps.
 
 > **Unofficial.** This app is not made by, endorsed by or affiliated with
-> Proton AG. Every Drive operation goes through Proton's own CLI, which also
-> keeps your login; this app never sees your password and contains none of
-> Proton's code.
+> Proton AG. Everything that changes your Drive goes through Proton's own
+> CLI, which also keeps your login; this app never sees your password. The
+> optional [events helper](#changes-at-once) is built from Proton's open
+> source, only reads, and has a sign-in of its own.
 
 ## What it does
 
@@ -28,6 +29,11 @@ out like Proton Drive's Windows and macOS apps.
   click **Sync now**. New files on Drive come down, new and changed files on
   this computer go up. Pause and resume at any time; a long first sync picks
   up where it stopped.
+- **Syncs at once when something changes.** Save, rename or delete a file in
+  a synced folder, and a sync starts a few seconds later. With the optional
+  [events helper](#changes-at-once), the same goes for what changes on Proton
+  Drive: Drive tells which items changed, and a sync fetches just those,
+  usually within a minute.
 - **Follows renames, moves and deletions.** Rename or move a file or folder
   on Drive or on this computer, and the other side follows. Delete a file on
   Drive, and the copy on this computer goes to its trash, where you can get
@@ -150,6 +156,25 @@ for it, which asks for your password. Run it, then close and reopen Dolphin.
 To see what the installer would do without changing anything:
 `scripts/install.sh --dry-run`.
 
+### 4. Optional: changes on Drive at once
+
+Without this step, a change **on this computer** is synced a few seconds
+after you make it, and a change **on Proton Drive** (from your phone, the
+web, another computer) is found by the next regular sync, within the hour.
+With the events helper, Drive tells this computer what changed, and it is
+synced within about a minute. See [Changes at once](#changes-at-once) for
+what the helper is before you decide.
+
+```sh
+helper/build.sh                     # needs git, curl and unzip; downloads about 1 GB, takes a few minutes
+scripts/install.sh                  # installs the helper with the rest
+proton-drive-sync events on
+proton-drive-sync events sign-in    # in your browser, on Proton's page
+```
+
+Or, after the first two lines, use **Settings → Changes at once** in the
+window. The helper is for 64-bit Intel and AMD computers.
+
 ## First start
 
 1. **Sign in.** The window shows **Sign in to Proton**; click it and sign in
@@ -176,7 +201,7 @@ To see what the installer would do without changing anything:
 | **Photos** | Your photo timeline and albums; download and upload photos. |
 | **Shared with me** | Files others share with you, and invitations. |
 | **Trash** | Restore, delete permanently, empty the trash. |
-| **Settings** | How often to sync, notifications, tray icon at login, renames, moves and deletions (on or off, and how many files go to the trash without asking), where downloads go, the CLI. |
+| **Settings** | How often to sync, syncing at once when something changes (and the events helper: turn on, sign in, turn off), notifications, tray icon at login, renames, moves and deletions (on or off, and how many files go to the trash without asking), where downloads go, the CLI. |
 | **Help** | Proton's guides, the log folder, and diagnostic info to copy into a bug report. |
 | **Your account** (bottom of the sidebar) | A menu with **Account and storage** (who is signed in, storage used, type your plan's size, sign out), **About**, Open Drive in the browser, Sign out and Quit. |
 
@@ -232,6 +257,7 @@ proton-drive-sync --full      # sync now, and look through every Drive folder ag
 proton-drive-sync --dry-run   # say what a sync would rename, move, remove, fetch and send; change nothing
 proton-drive-sync changes     # files that wait for your decision (then: changes remove, changes keep)
 proton-drive-sync pause       # pause syncing (resume: proton-drive-sync resume)
+proton-drive-sync events      # the events helper: is it set, signed in, used (then: events on, off, sign-in, sign-out)
 proton-drive-sync help        # everything else
 ```
 
@@ -258,8 +284,59 @@ looked through. What the app uploads itself is counted, so its own uploads
 do not make the next sync look again.
 
 A rename or a move on Drive leaves those numbers as they were. So a part of
-all folders is looked through in every sync as well, each folder once a day,
+all folders is looked through in every sync as well, each folder once a day
+(once a week when the [events helper](#changes-at-once) tells what changes),
 and `proton-drive-sync --full` looks through all of them right away.
+
+### Changes at once
+
+A small background program, the watcher, starts a sync when something
+changes, so you do not wait for the hourly one:
+
+- **On this computer:** it is told by Linux when a file or folder in a synced
+  folder is saved, made, renamed, moved or deleted. A sync starts two seconds
+  after the last change (ten at the most while changes keep coming).
+- **On Proton Drive, with the events helper:** Drive keeps a list of what
+  changed, in order. The helper asks for what is new on it every 30 seconds
+  (the pace Proton's own apps use) and tells the watcher. The sync that
+  follows asks the helper which items changed and looks at the folders they
+  are in, and at nothing else: on a Drive with 45,000 files that took about
+  ten seconds, where a regular sync that looks through folders took minutes.
+  The place in Drive's list is remembered, and moves on only when the folders
+  it named were really looked at; so a change that comes while the computer
+  is off, asleep or offline is told at the next sync.
+
+A sync started this way is a quick one: it leaves the daily (or weekly)
+round through the folders, and the comparison of Drive's numbers, to the
+regular syncs, which go on as before. When many changes come in a row the
+watcher waits a little longer between syncs, so it never runs one after the
+other without end. While syncing is paused it starts nothing.
+
+Turn all of this off under **Settings → Changes at once**
+(`"watch": false` in the settings file); the hourly sync is then the only
+one.
+
+**The events helper** is the optional part. Proton's CLI has no command for
+Drive's list of changes, although the software it is built on (Proton's Drive
+SDK) can read it. The helper is that same CLI, built on your computer from
+Proton's published source, with two read-only commands added; see
+[helper/README.md](helper/README.md). What you should know about it:
+
+- It is **a third-party program, not officially supported by Proton**. It
+  follows Proton's
+  [guidelines for personal projects](https://github.com/ProtonDriveApps/sdk#usage-guidelines-for-personal-projects):
+  it uses Proton's SDK, talks only to Proton's servers, and tells them
+  honestly that it is an outside program and not Proton's CLI.
+- It has **a sign-in of its own**, in your browser on Proton's page, and
+  shows up as a second session in your Proton account. Its session is kept in
+  your system keyring, apart from the CLI's. This app still never sees your
+  password.
+- It **only reads** which items changed (their ids, no names and no file
+  contents). Uploads, downloads, renames and deletions go through Proton's
+  official CLI, as before.
+- Proton says its SDK is not yet released for outside programs and may limit
+  them. **If the helper stops answering, nothing breaks:** the app says so in
+  the log and syncs as it does without it.
 
 **You can keep working while a sync runs.** A file you change, and a file or
 folder you make, while a folder is being downloaded is not taken for a
@@ -364,10 +441,12 @@ installer asks you to pause it first.
 scripts/install.sh --uninstall
 ```
 
-This removes the app, the background sync and the tray icon. Your files, your
-settings (`~/.config/proton-drive-sync`) and your Proton login are left as
-they are; it prints the command to remove the Dolphin plugin too. To sign out
-of Proton first, use **Sign out** in the account menu at the bottom of the sidebar.
+This removes the app, the background sync, the watcher and the tray icon.
+Your files, your settings (`~/.config/proton-drive-sync`) and your Proton
+login are left as they are; it prints the command to remove the Dolphin
+plugin too. To sign out of Proton first, use **Sign out** in the account menu
+at the bottom of the sidebar. The events helper, if you installed it, is
+signed out and removed: its session serves nothing else.
 
 ## Questions and problems
 
@@ -385,6 +464,24 @@ the trash here when its folder syncs both ways and the file is still what
 Drive had. When the app cannot be sure, it asks instead: look at the top of
 the Activity page, or run `proton-drive-sync changes`. A file you changed
 here after deleting it on Drive is kept and uploaded again.
+
+**How long until a change is synced?** A change on this computer: a few
+seconds until the sync starts. A change on Proton Drive: within about a
+minute with the [events helper](#changes-at-once), and at the next regular
+sync (every hour, or **Sync now**) without it. `proton-drive-sync status`
+says which of the two is in use ("Sync at once when something changes").
+
+**The events helper is "not signed in" or "does not answer".** Its session
+is separate from the CLI's and can end on its own. Sign it in again under
+**Settings → Changes at once** or with `proton-drive-sync events sign-in`.
+Until then syncing goes on as without the helper.
+
+**The watcher says "the system watches no more folders than that".** Linux
+limits how many folders one user's programs may watch. The watcher then
+watches what it can, and the regular sync finds the rest. Its messages are
+shown by `journalctl --user -u proton-drive-sync-watch`. To raise the limit
+until the next restart (needs your password):
+`sudo sysctl fs.inotify.max_user_watches=524288`.
 
 **A sync takes long although nothing changed.** The first sync after an
 update looks through every folder once, to learn Drive's numbers. After that,
@@ -456,10 +553,12 @@ collects nothing and sends nothing anywhere else.
 ## Privacy
 
 No account, no tracking, no analytics. The app talks to nothing but Proton's
-CLI on your computer. It keeps its settings in `~/.config/proton-drive-sync`
-and its state (the sync log, recent files, storage measurement) in
-`~/.local/state/proton-drive-sync`. Your Proton login is kept by Proton's CLI,
-not by this app.
+CLI on your computer and, if you set it up, the events helper, which talks
+only to Proton's servers. It keeps its settings in
+`~/.config/proton-drive-sync` and its state (the sync log, recent files,
+storage measurement) in `~/.local/state/proton-drive-sync`. Your Proton login
+is kept by Proton's CLI, not by this app; the helper's own session is kept in
+your system keyring.
 
 ## For developers
 
@@ -468,6 +567,7 @@ cargo test                       # unit tests and end-to-end engine tests (need 
 cargo build --release            # target/release/proton-drive-sync and proton-drive-sync-gui
 plugin/dolphin/build.sh          # target/plugin/protondrivesync.so (KDE only)
 scripts/stability.sh 10          # 10 full sync rounds with interruptions, against a pretend Drive
+helper/build.sh                  # target/helper/proton-drive-events (downloads Proton's source and Bun)
 scripts/screenshots.sh           # the pictures in assets/screenshots, from made-up demo data
 ```
 
@@ -478,17 +578,20 @@ crates/pds-core      the sync engine, the CLI wrapper, settings, history, deskto
 crates/pds-cli       the proton-drive-sync command
 crates/pds-gui       the window and the tray icon (GTK 4, libadwaita)
 plugin/dolphin       the Dolphin emblem plugin (a thin C++ shell, as KDE requires)
+helper/              the events helper: two commands and a patch for Proton's CLI source, and its build
 data/                icons, the desktop entry and the style sheet
 scripts/             install, stability check, screenshots
 ```
 
 Settings can be pointed elsewhere for testing with `PROTON_SYNC_CONFIG`,
-`PROTON_SYNC_STATE` and `PROTON_DRIVE_CLI`.
+`PROTON_SYNC_STATE`, `PROTON_DRIVE_CLI` and `PROTON_DRIVE_EVENTS`.
 
 ## Credits and license
 
 MIT License, see [LICENSE](LICENSE). Parts are ported from or modelled on
 VoxHash's [proton-drive-desktop](https://github.com/VoxHash/proton-drive-desktop)
-(MIT); see [THIRD-PARTY.md](THIRD-PARTY.md). Proton and Proton Drive are
+(MIT). The events helper is built from Proton's Drive SDK and CLI source
+(MIT, © Proton AG), which is downloaded when you build it. See
+[THIRD-PARTY.md](THIRD-PARTY.md). Proton and Proton Drive are
 trademarks of Proton AG. How this project is made with an AI assistant:
 [AI-DISCLOSURE.md](AI-DISCLOSURE.md).

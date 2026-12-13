@@ -5,12 +5,16 @@
 #   scripts/install.sh              build and install (or update)
 #   scripts/install.sh --dry-run    only show what would be done
 #   scripts/install.sh --uninstall  remove the program; your files, settings
-#                                   and Proton login are kept
+#                                   and Proton login are kept (the events
+#                                   helper, if installed, is signed out)
 #   scripts/install.sh --restore    put back an older Python setup that this
 #                                   script replaced (only if it kept a backup)
 #
 # The Dolphin emblem plugin (KDE only) goes into a system folder; the one
 # command that needs your password is printed at the end.
+#
+# The events helper (helper/, optional: it tells at once what changed on
+# Proton Drive) is installed with the rest if helper/build.sh has built it.
 set -eu
 
 top="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,6 +25,7 @@ state="${PROTON_SYNC_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/proton-drive-s
 backup="$share/proton-drive-sync/legacy-backup"
 units="$config/systemd/user"
 app_id=io.github.solosaftis.ProtonDriveSync
+helper="$bin/proton-drive-events"
 . "$top/plugin/dolphin/qt-paths.sh"
 plugin_dir="${QT6_PLUGINS:-/usr/lib/qt6/plugins}/kf6/overlayicon"
 
@@ -30,7 +35,7 @@ case "${1:-}" in
     --dry-run) mode=dry ;;
     --uninstall) mode=uninstall ;;
     --restore) mode=restore ;;
-    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "usage: $0 [--dry-run | --uninstall | --restore]" >&2; exit 2 ;;
 esac
 
@@ -64,6 +69,8 @@ stop_window() {
 
 remove_program() {
     systemctl --user disable --now proton-drive-sync.timer 2>/dev/null || true
+    systemctl --user disable --now proton-drive-sync-watch.service 2>/dev/null || true
+    rm -f "$units/proton-drive-sync-watch.service"
     stop_window
     rm -f "$config/autostart/$app_id.desktop" "$bin/proton-drive-sync-gui" \
         "$share/applications/$app_id.desktop" \
@@ -74,12 +81,25 @@ remove_program() {
 if [ "$mode" = uninstall ]; then
     echo "Removing Proton Drive Sync"
     remove_program
+    # The events helper has a sign-in of its own, which serves nothing else:
+    # it is ended, so that no session of a removed program stays in your
+    # Proton account. (Proton's own CLI and its login are not touched.)
+    helper_note=""
+    if [ -x "$helper" ]; then
+        if "$helper" auth logout >/dev/null 2>&1; then
+            helper_note="The events helper was signed out and removed."
+        else
+            helper_note="The events helper was removed. It could not be signed out: if it was signed in, end its session under Security in your Proton account settings."
+        fi
+        rm -f "$helper"
+    fi
     rm -f "$units/proton-drive-sync.service" "$units/proton-drive-sync.timer" "$bin/proton-drive-sync" \
         "$share"/icons/hicolor/scalable/emblems/emblem-protonsync-*.svg
     rm -rf "$share/proton-drive-sync/icons"
     systemctl --user daemon-reload 2>/dev/null || true
     echo "Done. Your synced folders, your settings ($config/proton-drive-sync)"
     echo "and your Proton login were left as they are."
+    [ -z "$helper_note" ] || echo "$helper_note"
     if [ -f "$plugin_dir/protondrivesync.so" ]; then
         echo
         echo "To remove the Dolphin plugin too (needs your password):"
@@ -155,11 +175,17 @@ for size in 16 22 24 32 48 64 128 256; do
     run install -D -m 644 "$top/data/icons/apps/$size/$app_id.png" "$share/icons/hicolor/${size}x$size/apps/$app_id.png"
 done
 for icon in "$top"/data/icons/*.png; do run install -m 644 "$icon" "$share/proton-drive-sync/icons/"; done
+# the events helper, if it was built (helper/build.sh); its sign-in is kept
+with_helper=no
+if [ -x "$top/target/helper/proton-drive-events" ]; then
+    with_helper=yes
+    run install -m 755 "$top/target/helper/proton-drive-events" "$helper"
+fi
 run gtk4-update-icon-cache -q -t -f "$share/icons/hicolor" 2>/dev/null || true
 # a running Plasma panel and menu only see icons in folders that existed when they started
 run gdbus emit --session --object-path /KIconLoader --signal org.kde.KIconLoader.iconChanged 0 >/dev/null 2>&1 || true
 
-echo "Turning on the background sync and the tray icon at login"
+echo "Turning on the background sync, the watcher and the tray icon at login"
 run "$bin/proton-drive-sync" timer on
 run "$bin/proton-drive-sync" autostart on
 if [ "$mode" != dry ]; then
@@ -180,6 +206,18 @@ esac
 command -v proton-drive >/dev/null 2>&1 || [ -x "$bin/proton-drive" ] ||
     echo "Note: Proton's proton-drive CLI was not found. Install it first (see README.md); the app asks for it too."
 [ -f "$backup/proton-drive-sync" ] && echo "To go back to the older Python setup: $0 --restore"
+if [ "$with_helper" = yes ]; then
+    if [ "$mode" != dry ] && ! "$bin/proton-drive-sync" events status 2>/dev/null | grep -q 'signed in; Proton Drive answers it'; then
+        echo
+        echo "The events helper is installed. To have changes on Proton Drive synced at once, turn it on and sign it in"
+        echo "(a sign-in of its own; it is a third-party program, not officially supported by Proton):"
+        echo "  proton-drive-sync events on"
+        echo "  proton-drive-sync events sign-in"
+    fi
+elif [ ! -x "$helper" ]; then
+    echo "Note: changes on Proton Drive are found by the regular sync. To have them synced at once, build the"
+    echo "  events helper (helper/build.sh, see \"Changes at once\" in README.md) and run this again."
+fi
 if [ "$with_plugin" = yes ] && ! cmp -s "$top/target/plugin/protondrivesync.so" "$plugin_dir/protondrivesync.so" 2>/dev/null; then
     echo
     echo "One step needs your password: the Dolphin plugin that draws the sync emblems."

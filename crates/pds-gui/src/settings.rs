@@ -7,7 +7,7 @@ use gtk::gio;
 
 use pds_core::cli::{self, CliError};
 use pds_core::config::{INTERVAL_MINUTES_MAX, INTERVAL_MINUTES_MIN, REMOVAL_LIMIT_MAX};
-use pds_core::{paths, systemd};
+use pds_core::{events, paths, systemd};
 
 use crate::common::{self, run_bg, Auth, Ctx};
 use crate::{actions, signin};
@@ -18,6 +18,57 @@ fn apply_timer(ctx: &Ctx, enabled: bool) {
     let result = if enabled { systemd::install_units(&actions::sync_program(), interval) } else { systemd::remove_units() };
     if let Err(e) = result {
         ctx.toast(&format!("systemd: {e}"));
+    }
+}
+
+/// How changes on Proton Drive are found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveChanges {
+    /// No events helper is installed.
+    NoHelper,
+    /// One is installed and not used.
+    Off,
+    /// It is used, and not signed in.
+    SignedOut,
+    /// It is used and Drive answers it.
+    On,
+    /// It is used, and could not ask Drive just now.
+    Unreachable,
+}
+
+impl DriveChanges {
+    /// Asks the helper; takes a second or so.
+    fn read(events_path: &str) -> DriveChanges {
+        match events::Helper::find(events_path) {
+            None if events::default_path().is_file() => DriveChanges::Off,
+            None => DriveChanges::NoHelper,
+            Some(helper) => match helper.signed_in() {
+                Ok(true) => DriveChanges::On,
+                Ok(false) => DriveChanges::SignedOut,
+                Err(_) => DriveChanges::Unreachable,
+            },
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            DriveChanges::NoHelper => "Found by the timed syncs. (The events helper is not installed.)",
+            DriveChanges::Off => "Found by the timed syncs. The events helper can tell them at once.",
+            DriveChanges::SignedOut => "The events helper is not signed in: found by the timed syncs until it is.",
+            DriveChanges::On => "Told at once by the events helper.",
+            DriveChanges::Unreachable => "The events helper could not ask Proton Drive just now.",
+        }
+    }
+
+    /// What the button beside it does.
+    fn button(self) -> Option<&'static str> {
+        match self {
+            DriveChanges::NoHelper => None,
+            DriveChanges::Off => Some("Turn on"),
+            DriveChanges::SignedOut => Some("Sign in"),
+            DriveChanges::On => Some("Turn off"),
+            DriveChanges::Unreachable => Some("Check again"),
+        }
     }
 }
 
@@ -90,6 +141,102 @@ pub fn page(ctx: &Rc<Ctx>) -> adw::PreferencesPage {
         });
     }
     page.add(&background);
+
+    // --- changes at once
+    let at_once = adw::PreferencesGroup::builder()
+        .title("Changes at once")
+        .description(
+            "With the events helper, Proton Drive tells this computer which items changed, and they are synced within about a minute. The helper only reads. It is a third-party program, not officially supported by Proton, and has a sign-in of its own.",
+        )
+        .build();
+    let watch_row = adw::SwitchRow::builder()
+        .title("Sync at once when something changes")
+        .subtitle("A change in a synced folder here starts a sync within seconds. Off: only the timer starts syncs.")
+        .active(config.watch)
+        .build();
+    let drive_row = adw::ActionRow::builder().title("Changes on Proton Drive").subtitle("Asking the events helper…").build();
+    let drive_button = gtk::Button::builder().valign(gtk::Align::Center).visible(false).build();
+    drive_row.add_suffix(&drive_button);
+    at_once.add(&watch_row);
+    at_once.add(&drive_row);
+    page.add(&at_once);
+    {
+        let ctx = ctx.clone();
+        watch_row.connect_active_notify(move |row| {
+            let on = row.is_active();
+            if ctx.config.borrow().watch != on {
+                ctx.update_config(|c| c.watch = on);
+            }
+        });
+    }
+    let drive_state = Rc::new(std::cell::Cell::new(DriveChanges::NoHelper));
+    let read_drive = {
+        let (ctx, drive_row, drive_button, drive_state) = (ctx.clone(), drive_row.clone(), drive_button.clone(), drive_state.clone());
+        Rc::new(move || {
+            let events_path = ctx.config.borrow().events_path.clone();
+            let (drive_row, drive_button, drive_state) = (drive_row.clone(), drive_button.clone(), drive_state.clone());
+            run_bg(
+                move || DriveChanges::read(&events_path),
+                move |state| {
+                    drive_state.set(state);
+                    drive_row.set_subtitle(state.text());
+                    drive_button.set_label(state.button().unwrap_or_default());
+                    drive_button.set_visible(state.button().is_some());
+                    drive_button.set_sensitive(true);
+                },
+            );
+        })
+    };
+    read_drive();
+    {
+        let (ctx, drive_row, read_drive) = (ctx.clone(), drive_row.clone(), read_drive.clone());
+        drive_button.connect_clicked(move |button| match drive_state.get() {
+            DriveChanges::NoHelper => {}
+            DriveChanges::Off => {
+                ctx.update_config(|c| c.events_path = events::default_path().display().to_string());
+                button.set_sensitive(false);
+                read_drive();
+            }
+            DriveChanges::On => {
+                ctx.update_config(|c| c.events_path.clear());
+                button.set_sensitive(false);
+                read_drive();
+            }
+            DriveChanges::Unreachable => {
+                button.set_sensitive(false);
+                read_drive();
+            }
+            DriveChanges::SignedOut => {
+                let Some(helper) = events::Helper::find(&ctx.config.borrow().events_path) else { return };
+                button.set_sensitive(false);
+                drive_row.set_subtitle("Sign in in your browser. The events helper is a third-party program, not officially supported by Proton.");
+                let (ctx, read_drive) = (ctx.clone(), read_drive.clone());
+                run_bg(
+                    move || {
+                        // (the helper opens the browser itself and waits, up to ten minutes)
+                        std::process::Command::new(helper.program())
+                            .args(["auth", "login"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .is_ok_and(|status| status.success())
+                    },
+                    move |signed_in| {
+                        read_drive();
+                        if !signed_in {
+                            ctx.toast("The events helper was not signed in.");
+                        } else if !ctx.config.borrow().paused {
+                            // the next sync notes where Drive's change stream is
+                            if let Err(e) = actions::sync_now() {
+                                ctx.toast(&e);
+                            }
+                        }
+                    },
+                );
+            }
+        });
+    }
 
     // --- renames, moves and deletions
     let changes = adw::PreferencesGroup::builder()

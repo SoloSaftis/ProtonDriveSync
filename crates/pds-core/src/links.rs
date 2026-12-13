@@ -433,6 +433,21 @@ impl Links {
         }
     }
 
+    /// Makes every folder that was last looked at between `before` and
+    /// `until` count as looked at at `before`, so that each is looked at
+    /// once more when its turn comes.
+    pub fn age_looks(&mut self, before: i64, until: i64) {
+        let before = before.max(1);
+        // (a look in the very second of `until` may have been before it)
+        let due = |seen: i64| seen > before && seen <= until;
+        if due(self.root_seen) {
+            self.root_seen = before;
+        }
+        for node in self.nodes.values_mut().filter(|node| node.dir && due(node.seen)) {
+            node.seen = before;
+        }
+    }
+
     pub fn set_seen(&mut self, dir: &str, at: i64) {
         if dir.is_empty() {
             self.root_seen = at;

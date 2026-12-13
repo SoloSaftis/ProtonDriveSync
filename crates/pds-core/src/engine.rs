@@ -82,7 +82,7 @@ use crate::cli::{self, Cancel, Cli, CliError, CliResult, Totals, TransferProgres
 use crate::config::{Config, Pair};
 use crate::status::{format_round, skipped_name, Cover, State, ROOT_KEY, ROUND_PROGRESS};
 use crate::util::{self, now_secs};
-use crate::{desktop, history, links, notify, paths, recent, shown};
+use crate::{desktop, events, history, links, notify, paths, recent, shown};
 
 mod changes;
 
@@ -96,6 +96,9 @@ const QUARANTINE_DAYS: i64 = 14;
 /// brought back from the trash, leave the totals as they were: only the walk
 /// finds those.
 pub const FULL_WALK_SECS: i64 = 24 * 3600;
+/// The same, for a pair whose changes on Drive are told by the change
+/// stream ([`events`]): the regular look is then only a safety net.
+pub const EVENTS_WALK_SECS: i64 = 7 * 24 * 3600;
 const RETRY_BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 
 /// What the engine is doing right now (`progress.json`), for the GUI.
@@ -209,6 +212,11 @@ pub struct Engine<'a> {
     pub trash_home: Option<PathBuf>,
     /// Tell what a sync would change, and change nothing (see [`preview`]).
     pub dry_run: bool,
+    /// Tells which items changed on Drive ([`Config::events_path`]).
+    pub events: Option<&'a events::Helper>,
+    /// Started because something changed: the folders that are only due for
+    /// their regular look are left to the timer's runs.
+    pub quick: bool,
     pub log: &'a (dyn Fn(&str) + Sync),
 }
 
@@ -2697,7 +2705,7 @@ impl PairRun<'_> {
     }
 }
 
-const STATE_FILES: [&str; 19] = [
+const STATE_FILES: [&str; 20] = [
     ROUND_FILE,
     ROUND_PROGRESS,
     SEEN_FILE,
@@ -2709,6 +2717,7 @@ const STATE_FILES: [&str; 19] = [
     links::FULL_LOOK_FILE,
     changes::FETCHING_FILE,
     changes::NO_IDS_FILE,
+    events::POSITION_FILE,
     "root",
     "remote",
     "status",
@@ -2864,6 +2873,8 @@ pub fn run(
         }
     };
     let started = Instant::now();
+    // (asked for by the watcher, see `events::watch`; the run that takes the mark is the quick one)
+    let quick = fs::remove_file(state_dir.join(events::QUICK_FILE)).is_ok();
     let pairs: Vec<&Pair> = config.enabled_pairs().filter(|p| only.is_none_or(|id| p.id == id)).collect();
     // folders that were stopped are waiting for this run now
     let mut resumed = false;
@@ -2895,6 +2906,7 @@ pub fn run(
         (_, Err(err)) => fail_all(err.to_string()),
         (Ok(()), Ok(cli)) => {
             let parallel = config.parallel_checks.clamp(1, crate::config::PARALLEL_CHECKS_MAX) as usize;
+            let helper = events::Helper::find(&config.events_path);
             let engine = Engine {
                 cli: &cli,
                 cancel,
@@ -2906,6 +2918,8 @@ pub fn run(
                 moves: config.sync_moves_and_deletions,
                 trash_home: config.trash_home.clone(),
                 dry_run: false,
+                events: helper.as_ref(),
+                quick,
                 log,
             };
             let mut outcomes = Vec::new();
@@ -2988,6 +3002,7 @@ pub fn preview(config: &Config, state_dir: &Path, only: Option<&str>, cancel: &C
         Ok(cli) => cli,
         Err(err) => return failed(err.to_string()),
     };
+    let helper = events::Helper::find(&config.events_path);
     let engine = Engine {
         cli: &cli,
         cancel,
@@ -2999,6 +3014,9 @@ pub fn preview(config: &Config, state_dir: &Path, only: Option<&str>, cancel: &C
         moves: config.sync_moves_and_deletions,
         trash_home: config.trash_home.clone(),
         dry_run: true,
+        events: helper.as_ref(),
+        // (what the next sync would do: a quick one, if the watcher asked for it)
+        quick: state_dir.join(events::QUICK_FILE).exists(),
         log,
     };
     let mut outcomes = Vec::new();

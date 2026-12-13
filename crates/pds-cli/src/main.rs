@@ -10,7 +10,7 @@ use pds_core::cli::Cancel;
 use pds_core::config::{Config, Pair};
 use pds_core::engine;
 use pds_core::links::{self, Decision, HeldItem};
-use pds_core::{history, paths, systemd, util};
+use pds_core::{events, history, paths, systemd, util, watch};
 
 const USAGE: &str = "\
 Usage: proton-drive-sync [COMMAND]
@@ -36,7 +36,17 @@ Commands:
   resume                       Sync again: automatic runs are back on and a run starts
                                now. Also: start.
   timer on | off | status      Install and enable, or remove, the systemd user timer
-                               that runs the sync in the background.
+                               that runs the sync in the background, and the watcher
+                               that starts a sync as soon as something changes.
+  events status                Tell whether changes on Proton Drive are told at once:
+                               whether the events helper is set, signed in and used.
+  events on [PATH] | off       Use the events helper (PATH, or the one the setup
+                               installed), or stop using it. The helper is a second
+                               program that only reads which items changed on Drive.
+                               It is not Proton's program and has a login of its own.
+  events sign-in | sign-out    Sign the events helper in (in your browser) or out.
+  watch                        Used by the background service: starts a sync as soon
+                               as something changes here or on Proton Drive.
   autostart on | off | status  Show the tray icon (the window, hidden) at login.
   handover                     Used by the setup after an update: a sync still running
                                the older version is stopped and this one carries on.
@@ -191,6 +201,8 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
             "running": running,
             "paused": config.paused,
             "timer_enabled": systemd::timer_enabled(),
+            "watching": config.watch && systemd::watch_running(),
+            "drive_events": events::Helper::find(&config.events_path).is_some(),
             "interval_minutes": config.interval_minutes,
             "progress": engine::Progress::load(&state_dir),
             "pairs": pairs,
@@ -218,6 +230,16 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
         println!("Background timer: on, every {} minutes.", config.interval_minutes);
     } else {
         println!("Background timer: off (turn it on with: proton-drive-sync timer on).");
+    }
+    let helper = events::Helper::find(&config.events_path).is_some();
+    if !config.watch {
+        println!("Sync at once when something changes: off in the settings.");
+    } else if !systemd::watch_running() {
+        println!("Sync at once when something changes: the watcher is not running (start it with: proton-drive-sync timer on).");
+    } else if helper {
+        println!("Sync at once when something changes: on, here and on Proton Drive.");
+    } else {
+        println!("Sync at once when something changes: on for changes here. Changes on Proton Drive are found by the timer's syncs (see: proton-drive-sync events status).");
     }
     let history = history::load(&state_dir);
     let stopped = history.last().is_some_and(|last| last.stopped);
@@ -452,13 +474,121 @@ fn cmd_start() -> Result<ExitCode, String> {
     }
 }
 
+/// Starts a sync in the background for the watcher.
+fn start_sync() -> Result<(), String> {
+    if systemd::units_installed() && systemd::available() {
+        return systemd::start_service();
+    }
+    // without the timer's units: a sync of its own, which goes on when the watcher ends
+    let exe: PathBuf = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(exe);
+    command.arg("sync").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn cmd_watch() -> Result<ExitCode, String> {
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+    loop {
+        let config = Config::load();
+        match watch::run(&config, &paths::state_dir(), &start_sync, &STOP, &log) {
+            watch::Ended::Stopped => return Ok(ExitCode::SUCCESS),
+            watch::Ended::SettingsChanged => log("the settings changed: watching with the new ones"),
+        }
+    }
+}
+
+fn cmd_events(args: &[String]) -> Result<ExitCode, String> {
+    let mut config = Config::load();
+    let helper = || events::Helper::find(&config.events_path);
+    const NOT_SET: &str = "No events helper is set. Build it with helper/build.sh, then: proton-drive-sync events on";
+    match args.first().map(String::as_str) {
+        Some("status") | None => {
+            let Some(helper) = helper() else {
+                println!("Changes on Proton Drive are found by the timer's syncs: no events helper is set.");
+                if events::default_path().is_file() {
+                    println!("One is installed at {}. Use it with: proton-drive-sync events on", paths::display_path(&events::default_path()));
+                }
+                return Ok(ExitCode::SUCCESS);
+            };
+            println!("Events helper: {}", paths::display_path(helper.program()));
+            match helper.signed_in() {
+                Ok(true) => println!("  signed in; Proton Drive answers it."),
+                Ok(false) => println!("  not signed in. Sign it in with: proton-drive-sync events sign-in"),
+                Err(err) => println!("  it could not ask Proton Drive now: {err}"),
+            }
+            for pair in config.enabled_pairs() {
+                let follows = events::Position::load(&pair.state_dir()).is_some();
+                println!(
+                    "  {}: {}",
+                    paths::display_path(&pair.local_path()),
+                    if follows { "changes on Drive are told at once" } else { "not yet (from its next complete sync on, if it syncs both ways)" }
+                );
+            }
+            println!("{}", if config.watch && systemd::watch_running() { "The watcher is running: a change starts a sync." } else { "The watcher is not running: what Drive tells is used by the timer's syncs." });
+        }
+        Some("on") => {
+            let path = match args.get(1) {
+                Some(path) => paths::expand_tilde(path),
+                None => events::default_path(),
+            };
+            if !path.is_file() {
+                return Err(format!("{} is not there. {NOT_SET} [PATH]", path.display()));
+            }
+            config.events_path = path.display().to_string();
+            config.save().map_err(|e| format!("could not save the settings: {e}"))?;
+            println!("The events helper is set: {}", paths::display_path(&path));
+            match events::Helper::new(path).signed_in() {
+                Ok(true) => println!("It is signed in. From the next sync on, changes on Proton Drive are told at once."),
+                Ok(false) => println!("It is not signed in yet. Sign it in with: proton-drive-sync events sign-in"),
+                Err(err) => println!("It could not ask Proton Drive now: {err}"),
+            }
+        }
+        Some("off") => {
+            config.events_path.clear();
+            config.save().map_err(|e| format!("could not save the settings: {e}"))?;
+            println!("The events helper is no longer used: changes on Proton Drive are found by the timer's syncs. (It stays signed in; sign it out with: proton-drive-sync events sign-out, after turning it on again.)");
+        }
+        Some("sign-in") => {
+            let helper = helper().or_else(|| Some(events::default_path()).filter(|path| path.is_file()).map(events::Helper::new)).ok_or(NOT_SET)?;
+            println!("The events helper is a third-party program, not officially supported by Proton.");
+            let status = std::process::Command::new(helper.program()).args(["auth", "login"]).status().map_err(|e| format!("could not run the events helper: {e}"))?;
+            if !status.success() {
+                return Err("the events helper was not signed in".into());
+            }
+            if config.events_path.is_empty() {
+                println!("Use it with: proton-drive-sync events on");
+            }
+        }
+        Some("sign-out") => {
+            let helper = helper().or_else(|| Some(events::default_path()).filter(|path| path.is_file()).map(events::Helper::new)).ok_or(NOT_SET)?;
+            helper.sign_out().map_err(|e| e.to_string())?;
+            println!("The events helper is signed out.");
+        }
+        Some(other) => return Err(format!("unknown events command: {other} (use status, on, off, sign-in or sign-out)")),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_timer(args: &[String]) -> Result<ExitCode, String> {
     match args.first().map(String::as_str) {
         Some("on") => {
             let config = Config::load();
             let exe: PathBuf = std::env::current_exe().map_err(|e| e.to_string())?;
             systemd::install_units(&exe, config.interval_minutes)?;
-            println!("The sync now runs every {} minutes in the background.", config.interval_minutes);
+            println!("The sync now runs every {} minutes in the background, and at once when something changes.", config.interval_minutes);
         }
         Some("off") => {
             systemd::remove_units()?;
@@ -517,6 +647,8 @@ fn main() -> ExitCode {
         "start" | "resume" => cmd_start(),
         "handover" => cmd_handover(),
         "timer" => cmd_timer(rest),
+        "events" => cmd_events(rest),
+        "watch" => cmd_watch(),
         "autostart" => cmd_autostart(rest),
         "version" | "--version" | "-V" => {
             println!("proton-drive-sync {}", pds_core::VERSION);
