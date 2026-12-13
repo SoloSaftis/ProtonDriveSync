@@ -1,8 +1,9 @@
 #!/bin/sh
 # Makes the pictures in assets/screenshots/ from made-up demo data, never from
 # your own files or account: a pretend Drive (scripts/demo/fake-proton-drive.py,
-# signed in as you@example.com) in /tmp/pds-demo, synced twice by the real
-# engine so the Activity page has something to show.
+# signed in as you@example.com) in /tmp/pds-demo, synced three times by the
+# real engine so the Activity page has something to show: files fetched and
+# sent, a rename and a move.
 #
 #   scripts/screenshots.sh        needs a release build and gtk4-broadwayd
 set -eu
@@ -17,7 +18,7 @@ done
 command -v gtk4-broadwayd >/dev/null || { echo "Needs gtk4-broadwayd (part of GTK 4)" >&2; exit 1; }
 
 rm -rf "$demo"
-mkdir -p "$demo/remote/my-files" "$demo/home/ProtonDrive" "$demo/state" "$demo/run" "$out"
+mkdir -p "$demo/remote/my-files" "$demo/remote/trash" "$demo/home/ProtonDrive" "$demo/state" "$demo/run" "$out"
 chmod 700 "$demo/run"
 cat > "$demo/proton-drive" <<EOF
 #!/bin/sh
@@ -43,6 +44,7 @@ file "$r/Projects/Website/index.html" 9K
 file "$r/Projects/Website/style.css" 4K
 file "$r/Music/Demo track.flac" 31M
 file "$r/Taxes 2025.pdf" 640K
+file "$r/Inbox/Scan.pdf" 310K
 l="$demo/home/ProtonDrive"
 file "$l/Recipes/Pancakes.md" 2K
 file "$l/Recipes/Lasagne.md" 3K
@@ -59,6 +61,11 @@ sleep 1.2
 file "$l/Projects/Garden plan.odt" 86K
 file "$l/Documents/Notes/Shopping.md" 1K
 file "$l/Pictures/Holiday 2026/Picnic.jpg" 4700K
+sleep 1.2
+sync
+# a rename and a move made on this computer follow on Drive in the run after that
+mv "$l/Documents/Notes/Ideas.md" "$l/Documents/Notes/Plans.md"
+mv "$l/Inbox/Scan.pdf" "$l/Documents/Scan.pdf"
 sleep 1.2
 sync
 grep -q '^synced' "$demo/state/status" || { echo "The demo sync did not finish; see $demo/sync.log" >&2; exit 1; }

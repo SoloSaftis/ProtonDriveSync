@@ -8,7 +8,7 @@
 
 KDE Plasma · GNOME · a desktop window, a tray icon and sync emblems in your file manager · free and open source
 
-<img src="assets/screenshots/activity.png" alt="The Activity page: synced, with the files that were just uploaded and downloaded, the Pause sync button and the storage meter" width="820">
+<img src="assets/screenshots/activity.png" alt="The Activity page: synced, with a file that was renamed, one that was moved and the files that were just uploaded and downloaded, the Pause sync button and the storage meter" width="820">
 
 </div>
 
