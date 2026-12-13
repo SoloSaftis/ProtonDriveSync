@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds and installs Proton Drive Sync for the current user (in ~/.local),
-# turns on the background sync and the tray icon at login.
+# turns on the background sync and the tray icon at login. In the download
+# from the Releases page the programs are built already: nothing is built
+# then, and no build tools are needed (there it is also ./install.sh).
 #
 #   scripts/install.sh              build and install (or update)
 #   scripts/install.sh --dry-run    only show what would be done
@@ -35,7 +37,7 @@ case "${1:-}" in
     --dry-run) mode=dry ;;
     --uninstall) mode=uninstall ;;
     --restore) mode=restore ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "usage: $0 [--dry-run | --uninstall | --restore]" >&2; exit 2 ;;
 esac
 
@@ -122,32 +124,72 @@ if [ "$mode" = restore ]; then
     exit 0
 fi
 
-# --- what the build needs
-missing=""
-command -v cargo >/dev/null 2>&1 || missing="$missing Rust(cargo)"
-command -v cc >/dev/null 2>&1 || missing="$missing C-compiler"
-if command -v pkg-config >/dev/null 2>&1; then
-    pkg-config --atleast-version=4.14 gtk4 2>/dev/null || missing="$missing GTK-4.14-dev"
-    pkg-config --atleast-version=1.6 libadwaita-1 2>/dev/null || missing="$missing libadwaita-1.6-dev"
-else
-    missing="$missing pkg-config"
-fi
-if [ -n "$missing" ]; then
-    echo "Missing to build:$missing" >&2
-    echo "See \"Install\" in README.md for the command for your Linux." >&2
-    exit 1
-fi
-with_plugin=no
-if [ -n "$QT6_MOC" ] && [ -d /usr/include/KF6/KIOCore ] && command -v g++ >/dev/null 2>&1; then
-    with_plugin=yes
-fi
+# What a program that is built already lacks to run here: a library that is
+# not installed or is too old. Empty if it runs (or if that cannot be told).
+lacks() {
+    command -v ldd >/dev/null 2>&1 || return 0
+    ldd -r "$1" 2>&1 | grep -E 'not found|undefined symbol' | sed 's/^[[:space:]]*//' | sort -u | head -4
+}
+# True if version $1 is at least version $2.
+at_least() {
+    [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]
+}
 
-echo "Building…"
-(cd /tmp && run cargo build --release --manifest-path "$top/Cargo.toml")
-if [ "$with_plugin" = yes ]; then
-    run "$top/plugin/dolphin/build.sh"
+with_plugin=no
+if [ -f "$top/PREBUILT" ]; then
+    # --- the download with the programs built already: what they need to run
+    built_for=$(sed -n 's/^arch=//p' "$top/PREBUILT")
+    if [ "$(uname -m)" != "$built_for" ]; then
+        echo "This download is for $built_for computers; this one is $(uname -m)." >&2
+        echo "Build it from source instead: see \"Install\" in README.md. Nothing was changed." >&2
+        exit 1
+    fi
+    problems=$(for program in proton-drive-sync proton-drive-sync-gui; do lacks "$top/target/release/$program"; done | sort -u)
+    if [ -n "$problems" ]; then
+        echo "This download does not run on this system:" >&2
+        echo "$problems" | sed 's/^/  /' >&2
+        echo "It needs GTK 4.14 and libadwaita 1.6 or newer (README.md, \"Install\", has the command" >&2
+        echo "that installs them for your Linux). On an older system, build it from source there." >&2
+        echo "Nothing was changed." >&2
+        exit 1
+    fi
+    # The Dolphin plugin runs with the Qt it was built with, or a newer one.
+    plugin_qt=$(sed -n 's/^qt=//p' "$top/PREBUILT")
+    if [ -f "$top/target/plugin/protondrivesync.so" ] && [ -n "$QT6_PLUGINS" ] && [ -d "$QT6_PLUGINS/kf6" ]; then
+        if [ -n "$QT6_VERSION" ] && [ -n "$plugin_qt" ] && at_least "$QT6_VERSION" "$plugin_qt" && [ -z "$(lacks "$top/target/plugin/protondrivesync.so")" ]; then
+            with_plugin=yes
+        else
+            echo "Skipping the Dolphin emblem plugin: the one in this download was built for Qt $plugin_qt or newer"
+            echo "  (here: Qt ${QT6_VERSION:-unknown}). Everything else works; for the emblems, build from source (README.md)."
+        fi
+    fi
 else
-    echo "Skipping the Dolphin emblem plugin (needs Qt 6 and KDE Frameworks 6 development files; KDE only)."
+    # --- what the build needs
+    missing=""
+    command -v cargo >/dev/null 2>&1 || missing="$missing Rust(cargo)"
+    command -v cc >/dev/null 2>&1 || missing="$missing C-compiler"
+    if command -v pkg-config >/dev/null 2>&1; then
+        pkg-config --atleast-version=4.14 gtk4 2>/dev/null || missing="$missing GTK-4.14-dev"
+        pkg-config --atleast-version=1.6 libadwaita-1 2>/dev/null || missing="$missing libadwaita-1.6-dev"
+    else
+        missing="$missing pkg-config"
+    fi
+    if [ -n "$missing" ]; then
+        echo "Missing to build:$missing" >&2
+        echo "See \"Install\" in README.md for the command for your Linux." >&2
+        exit 1
+    fi
+    if [ -n "$QT6_MOC" ] && [ -d /usr/include/KF6/KIOCore ] && command -v g++ >/dev/null 2>&1; then
+        with_plugin=yes
+    fi
+
+    echo "Building…"
+    (cd /tmp && run cargo build --release --manifest-path "$top/Cargo.toml")
+    if [ "$with_plugin" = yes ]; then
+        run "$top/plugin/dolphin/build.sh"
+    else
+        echo "Skipping the Dolphin emblem plugin (needs Qt 6 and KDE Frameworks 6 development files; KDE only)."
+    fi
 fi
 
 # an older Python setup of this project, if there is one, is kept for --restore
@@ -217,6 +259,7 @@ if [ "$with_helper" = yes ]; then
 elif [ ! -x "$helper" ]; then
     echo "Note: changes on Proton Drive are found by the regular sync. To have them synced at once, build the"
     echo "  events helper (helper/build.sh, see \"Changes at once\" in README.md) and run this again."
+    [ ! -f "$top/PREBUILT" ] || echo "  (The helper is not in the download: it is built from Proton's source on your computer.)"
 fi
 if [ "$with_plugin" = yes ] && ! cmp -s "$top/target/plugin/protondrivesync.so" "$plugin_dir/protondrivesync.so" 2>/dev/null; then
     echo

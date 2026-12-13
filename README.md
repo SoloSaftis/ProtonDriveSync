@@ -17,6 +17,11 @@ Proton has no Drive app for Linux, only a command-line program, the official
 Drive Sync puts a window, a tray icon and automatic syncing around it, laid
 out like Proton Drive's Windows and macOS apps.
 
+**To get it:** [Install](#install) has the two steps. The app comes
+ready-built on the
+[Releases page](https://github.com/SoloSaftis/ProtonDriveSync/releases/latest):
+download, unpack, run the installer.
+
 > **Unofficial.** This app is not made by, endorsed by or affiliated with
 > Proton AG. Everything that changes your Drive goes through Proton's own
 > CLI, which also keeps your login; this app never sees your password. The
@@ -77,6 +82,9 @@ out like Proton Drive's Windows and macOS apps.
 
 December 2026:
 
+- **A download that needs no building.** The Releases page has the app
+  ready-built with its installer: download, unpack, run `install.sh`. See
+  [Install](#the-quick-way-the-download).
 - **Deleting on this computer moves the file to Drive's trash.** Before, a
   file you deleted here was downloaded again. Now it goes to the trash on
   Proton Drive, like in Proton's own apps, and you can put it back from the
@@ -90,7 +98,7 @@ December 2026:
   changes on Proton Drive (from your phone, the web, another computer) is
   synced within about a minute, where it took up to an hour before. See
   [Changes at once](#changes-at-once); the helper is step 4 of
-  [Install](#4-optional-changes-on-drive-at-once).
+  [Install](#3-optional-changes-on-drive-at-once).
 - **New commands and settings for it:** `proton-drive-sync events` (status,
   on, off, sign-in, sign-out), and **Settings → Changes at once** in the
   window. `proton-drive-sync status` says whether syncing at once is on.
@@ -116,8 +124,13 @@ and sign it in.
 
 You need a 64-bit Linux with **GTK 4.14** and **libadwaita 1.6** or newer:
 Arch, Manjaro, CachyOS, Fedora 41+, openSUSE Tumbleweed, Debian 13, Ubuntu
-25.04 or newer. It is installed from source, for your user only; it takes a
-few minutes.
+25.04 or newer.
+
+Two steps: Proton's CLI, then the app. The app is **installed**, not just
+started: it goes into `~/.local` for your user, gets an entry in the
+application menu, syncs in the background and shows its tray icon at login.
+Nothing needs the administrator password, except the optional emblems in
+Dolphin.
 
 ### 1. Install Proton's CLI
 
@@ -150,10 +163,66 @@ they are the same:
 echo "3533025ba69ae112b64e3e01fbcc1ad0688136a4043f6cf6a72886967d85fdcd9ec235479c2e113171614be5225bfba93427509a05ca5aa6071d924fa7e91ca8  $HOME/.local/bin/proton-drive" | sha512sum -c
 ```
 
-### 2. Install what the build needs
+### 2. Install the app
 
-Pick your Linux. The second line is for the Dolphin emblems on KDE Plasma;
-skip it on GNOME.
+There are two ways. The download is the quick one; building from source
+works on more systems and on ARM computers.
+
+#### The quick way: the download
+
+For 64-bit Intel and AMD computers. In a terminal:
+
+```sh
+cd ~/Downloads
+curl -LO https://github.com/SoloSaftis/ProtonDriveSync/releases/latest/download/proton-drive-sync-linux-x86_64.tar.gz
+tar -xzf proton-drive-sync-linux-x86_64.tar.gz
+proton-drive-sync/install.sh
+```
+
+(Or download `proton-drive-sync-linux-x86_64.tar.gz` in your browser from
+the [Releases page](https://github.com/SoloSaftis/ProtonDriveSync/releases/latest),
+unpack it, and run `install.sh` in the folder `proton-drive-sync`.)
+
+That is all: the installer copies the app into `~/.local`, turns on the
+background sync and the tray icon at login, and opens the window. Go on with
+[First start](#first-start).
+
+- **If it says the download does not run on this system**, GTK 4 or
+  libadwaita is missing or too old, and nothing was changed. Most desktops
+  have them. To install them: `sudo pacman -S --needed gtk4 libadwaita`
+  (Arch and its relatives), `sudo dnf install gtk4 libadwaita` (Fedora),
+  `sudo zypper install libgtk-4-1 libadwaita-1-0` (openSUSE),
+  `sudo apt install libgtk-4-1 libadwaita-1-0` (Debian, Ubuntu). If your
+  system's versions are older than the ones above, build from source on a
+  newer system, or update.
+- **KDE Plasma only:** the emblems in Dolphin come from a small plugin that
+  has to go into a system folder. If the one in the download fits your
+  system, the installer ends by printing the one command for it, which asks
+  for your password. Run it, then close and reopen Dolphin. If it does not
+  fit (it needs a Qt as new as the one it was built with), the installer
+  says so; everything else works, and building from source gives you the
+  emblems.
+- **To check the download** before you unpack it, get the checksum file too
+  and compare. This prints `OK` when the file is the one that was published:
+
+  ```sh
+  curl -LO https://github.com/SoloSaftis/ProtonDriveSync/releases/latest/download/proton-drive-sync-linux-x86_64.tar.gz.sha256
+  sha256sum -c proton-drive-sync-linux-x86_64.tar.gz.sha256
+  ```
+- To see what the installer would do without changing anything:
+  `proton-drive-sync/install.sh --dry-run`.
+- When the installer is done (and, on KDE, the command for the plugin), you
+  can delete the folder and the downloaded file. To uninstall or update
+  later, download it again (see [Update](#update) and
+  [Uninstall](#uninstall)).
+
+Proton's CLI is not in the download: it is Proton's program, and you get it
+from Proton (step 1).
+
+#### Or: build it from source
+
+First install what the build needs. Pick your Linux. The second line is for
+the Dolphin emblems on KDE Plasma; skip it on GNOME.
 
 **Arch, Manjaro, CachyOS, EndeavourOS**
 ```sh
@@ -184,7 +253,7 @@ for it). The Rust that comes with a distribution can be older, on Debian and
 Ubuntu for example: if `cargo --version` shows less than 1.92, get the
 current Rust from [rustup.rs](https://rustup.rs) instead.
 
-### 3. Build and install
+Then build and install:
 
 ```sh
 git clone https://github.com/SoloSaftis/ProtonDriveSync.git
@@ -203,7 +272,7 @@ for it, which asks for your password. Run it, then close and reopen Dolphin.
 To see what the installer would do without changing anything:
 `scripts/install.sh --dry-run`.
 
-### 4. Optional: changes on Drive at once
+### 3. Optional: changes on Drive at once
 
 Without this step, a change **on this computer** is synced a few seconds
 after you make it, and a change **on Proton Drive** (from your phone, the
@@ -212,12 +281,18 @@ With the events helper, Drive tells this computer what changed, and it is
 synced within about a minute. See [Changes at once](#changes-at-once) for
 what the helper is before you decide.
 
+In the folder you installed from (`ProtonDriveSync` from git, or
+`proton-drive-sync` from the download):
+
 ```sh
 helper/build.sh                     # needs git, curl, unzip and sha256sum; downloads about 1 GB, takes a few minutes
 scripts/install.sh                  # installs the helper with the rest
 proton-drive-sync events on
 proton-drive-sync events sign-in    # in your browser, on Proton's page
 ```
+
+The helper is not in the download: it is built on your computer from
+Proton's own source, which the first command fetches.
 
 Or, after the first two lines, use **Settings → Changes at once** in the
 window. The helper is for 64-bit Intel and AMD computers.
@@ -518,6 +593,12 @@ image file) is uploaded without a preview instead of failing the sync.
 
 ## Update
 
+If you installed from the download: download it again and run the installer
+again, as in [Install](#the-quick-way-the-download). It replaces the app and
+keeps everything else.
+
+If you built from source:
+
 ```sh
 cd ProtonDriveSync
 git pull
@@ -531,8 +612,10 @@ something in `helper/`; its sign-in is kept.
 
 ## Uninstall
 
+In the folder you installed from (download it again if you deleted it):
+
 ```sh
-scripts/install.sh --uninstall
+scripts/install.sh --uninstall      # in the download also: ./install.sh --uninstall
 ```
 
 This removes the app, the background sync, the watcher and the tray icon.
@@ -687,6 +770,7 @@ plugin/dolphin/build.sh          # target/plugin/protondrivesync.so (KDE only)
 scripts/stability.sh 10          # 10 full sync rounds with interruptions, against a pretend Drive
 helper/build.sh                  # target/helper/proton-drive-events (downloads Proton's source and Bun)
 scripts/screenshots.sh           # the pictures in assets/screenshots, from made-up demo data
+scripts/make-release.sh          # target/dist/proton-drive-sync-linux-ARCH.tar.gz: the download for the Releases page
 ```
 
 ```
@@ -698,7 +782,7 @@ crates/pds-gui       the window and the tray icon (GTK 4, libadwaita)
 plugin/dolphin       the Dolphin emblem plugin (a thin C++ shell, as KDE requires)
 helper/              the events helper: two commands and a patch for Proton's CLI source, and its build
 data/                icons, the desktop entry and the style sheet
-scripts/             install, stability check, screenshots
+scripts/             install, stability check, screenshots, the download for the Releases page
 ```
 
 Settings can be pointed elsewhere for testing with `PROTON_SYNC_CONFIG`,
