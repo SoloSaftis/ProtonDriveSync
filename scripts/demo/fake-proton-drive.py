@@ -170,6 +170,19 @@ def main(argv):
             return 1
         print(json.dumps([{"ok": True}]))
         return 0
+    if cmd == ["filesystem", "trash"]:
+        src = local_of(args[2])
+        if not os.path.exists(src):
+            print("Node not found", file=sys.stderr)
+            return 1
+        uid, there, n = uid_of(src), os.path.join(REMOTE, "trash", os.path.basename(src)), 1
+        while os.path.exists(there):
+            n += 1
+            there = os.path.join(REMOTE, "trash", f"{os.path.basename(src)} ({n})")
+        os.makedirs(os.path.dirname(there), exist_ok=True)
+        os.rename(src, there)
+        print(json.dumps([{"uid": uid, "ok": True}]))
+        return 0
     if cmd in (["photo", "timeline"], ["album", "list"], ["invitation", "list"], ["album", "photos"]):
         print("[]")
         return 0

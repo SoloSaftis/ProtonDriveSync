@@ -22,6 +22,7 @@ FAKE_CTL holds switches:
   fail-info       (lines)        names of items `filesystem info` fails for
   fail-trash-list (file exists)  the trash cannot be listed
   fail-move       (lines)        names of items that cannot be renamed or moved
+  fail-trash      (lines)        names of items that cannot be moved to the trash
   unreadable      (lines)        names of items whose name cannot be decrypted
   no-sha1         (lines)        file names Drive states no SHA-1 for (uploaded
                                  long ago); an upload gives them one
@@ -447,7 +448,12 @@ def main(argv):
         print(json.dumps([{"uid": uid_of(new), "ok": True}]) if as_json else f"✅ {name}")
         return 0
     if args[:2] == ["filesystem", "trash"]:
-        uid = to_trash(resolve(args[2]))
+        path = resolve(args[2])
+        if os.path.basename(path) in ctl_lines("fail-trash"):
+            # (like the real CLI: it ends well, and says for the item that it failed)
+            print(json.dumps([{"uid": uid_of(path), "ok": False, "error": {"message": "Drive is busy"}}]) if as_json else "❌ Drive is busy")
+            return 0
+        uid = to_trash(path)
         print(json.dumps([{"uid": uid, "ok": True}]) if as_json else "✅ moved to the trash")
         return 0
     if args[:2] == ["filesystem", "restore"]:

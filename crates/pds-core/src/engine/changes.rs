@@ -19,7 +19,8 @@
 //!    trash, or that Drive no longer knows, was deleted; an id that is new
 //!    is a new item;
 //! 5. does the same here: renames and moves; moves to the desktop's trash
-//!    what Drive deleted; fetches what is new.
+//!    what Drive deleted; fetches what is new;
+//! 6. moves to Drive's trash what was deleted here.
 //!
 //! What may be removed here, and what never is:
 //!
@@ -42,8 +43,26 @@
 //!   something Drive does not have there, that item gets a name of its own
 //!   first and is sent to Drive as a new one.
 //!
-//! A file deleted here, and not on Drive, is fetched again: deleting here
-//! does not delete on Drive.
+//! What was deleted here goes to Drive's trash, and what never does:
+//!
+//! * Only into Drive's trash, from where it can be put back; nothing is
+//!   ever deleted for good, and Drive's trash is never emptied.
+//! * Only an item that is remembered, whose local path is gone, in a local
+//!   folder that could be read and is the folder that was remembered (by
+//!   its inode: a folder that was replaced, or whose disk is not connected,
+//!   is another one). The synced folder itself is checked the same way
+//!   before anything is done.
+//! * Only what Drive still has as it was here: a file in the version that
+//!   was here (where that is not known, a file of that size); a folder in
+//!   which Drive has nothing but what was here, every file in the version
+//!   that was here. Else Drive has something the person never saw here,
+//!   and the item is fetched again instead. A folder goes as one item.
+//! * When more files were deleted here at once than the limit in the
+//!   settings, or the folder they were in is not the one remembered, none
+//!   goes until the person says so; until then they are not fetched again
+//!   either.
+//! * With [`crate::config::Config::trash_on_drive`] off, what is gone from
+//!   here and still on Drive is fetched again, as before.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -464,6 +483,39 @@ struct Plan {
     /// Folders (ids) an item was moved into or out of here, as on Drive:
     /// Drive's totals for them are not the ones remembered.
     worked: BTreeSet<String>,
+    /// What was deleted here while Drive still has it as it was here: it
+    /// goes to Drive's trash.
+    gone: Vec<GoneHere>,
+    /// Remembered items (where they were here) that are gone from here and
+    /// that this run does not make or fetch again, with everything below
+    /// them: they go to Drive's trash, or wait for the person's word.
+    left: BTreeSet<String>,
+}
+
+/// A remembered item that was deleted here, and that Drive still has as it
+/// was here.
+#[derive(Debug, Clone)]
+struct GoneHere {
+    uid: String,
+    /// Where it was here.
+    path: String,
+    dir: bool,
+    /// How many files it stands for.
+    files: u64,
+    /// The person said yes to it.
+    approved: bool,
+    /// The folder it was in is not the one that was remembered: asked
+    /// about, however few files it stands for.
+    ask: bool,
+}
+
+/// Whether Drive has a deleted item as it was here.
+enum AsItWas {
+    Yes,
+    /// Drive has something in it that was not here; what, in words.
+    No(String),
+    /// It could not be told this time; why.
+    Unknown(String),
 }
 
 /// The remembered items Drive deleted, by id.
@@ -590,10 +642,14 @@ pub(super) struct Changes {
     said: Option<Instant>,
     /// How many files this run found to hold.
     held_new: u64,
+    /// How many of those were deleted here (and are still on Drive).
+    held_new_gone: u64,
     adopted: usize,
     renamed_here: usize,
     renamed_on_drive: usize,
     trashed: usize,
+    /// Files moved to Drive's trash because they were deleted here.
+    trashed_on_drive: u64,
     kept: usize,
 }
 
@@ -865,6 +921,7 @@ impl PairRun<'_> {
             return Err(err);
         }
         let removal = self.settle(&mut links, &seen, trashed.as_ref(), &mut plan)?;
+        self.settle_gone(&mut plan);
         if engine.dry_run {
             self.report(&mut links, &plan, &removal, now);
             self.changes.links = Some(links);
@@ -875,6 +932,9 @@ impl PairRun<'_> {
         self.save_links(&links)?;
         self.remove_all(&mut links, &mut plan, &removal);
         self.hold_all(&mut links, &mut plan, now);
+        self.save_held(&links)?;
+        self.save_links(&links)?;
+        self.trash_gone(&mut links, &mut plan)?;
         self.save_held(&links)?;
         self.save_links(&links)?;
         let clean = self.fetch_all(&mut links, &mut plan)?;
@@ -948,7 +1008,9 @@ impl PairRun<'_> {
         let c = &self.changes;
         self.outcome.renamed = (c.renamed_here + c.renamed_on_drive) as u32;
         self.outcome.removed = c.trashed as u32;
+        self.outcome.trashed_on_drive = c.trashed_on_drive as u32;
         self.outcome.held_new = c.held_new as u32;
+        self.outcome.held_new_gone = c.held_new_gone as u32;
         self.outcome.held = links::Held::load(&self.state).waiting().map(|item| item.files.max(1)).sum::<u64>() as u32;
     }
 
@@ -1040,6 +1102,13 @@ impl PairRun<'_> {
             if item.proven || scan.unknown(&item.path) {
                 continue;
             }
+            if item.gone_here {
+                // deleted here: asked about for as long as it is gone from here and remembered
+                if scan.entries.contains_key(&item.path) || links.get(&item.path).is_none() {
+                    gone.push(item.path.clone());
+                }
+                continue;
+            }
             if let Some(here) = scan.entries.get(&item.path).filter(|here| !here.dir) {
                 // (a program that saves a file anew gives it another inode: it is the file at that place)
                 links.held[at].ino = here.ino;
@@ -1068,7 +1137,8 @@ impl PairRun<'_> {
         if self.engine.dry_run {
             return Ok(());
         }
-        let decided: Vec<HeldItem> = links.held.iter().filter(|item| item.decision.is_some()).cloned().collect();
+        // (what was deleted here is carried out with the look at its folder: see `gone_here`)
+        let decided: Vec<HeldItem> = links.held.iter().filter(|item| item.decision.is_some() && !item.gone_here).cloned().collect();
         if decided.is_empty() {
             return Ok(());
         }
@@ -1493,9 +1563,12 @@ impl PairRun<'_> {
         for path in back {
             want(path, Reach::One);
         }
-        // the folders something is gone from here: what Drive still has is fetched again
+        // The folders something is gone from here: what Drive still has
+        // goes to Drive's trash, or is fetched again. (Not what waits for
+        // the person's word: nothing is to do about it until then.)
         for path in links::vanished(links, scan) {
-            if !self.changes.waiting_here.contains(&path) {
+            let asked = links.held_gone(&path).is_some_and(|item| item.decision.is_none());
+            if !self.changes.waiting_here.contains(&path) && !asked {
                 want(links::parent_of(&path), Reach::One);
             }
         }
@@ -1678,13 +1751,14 @@ impl PairRun<'_> {
         let shown: HashSet<&str> = seen.folders.values().flat_map(|look| look.children.iter()).map(|child| child.uid.as_str()).collect();
         for uid in seen.order() {
             if let Some(look) = seen.folders.get(&uid) {
-                self.plan_folder(links, scan, look, &shown, stamp, &mut plan);
+                self.plan_folder(links, scan, seen, look, &shown, stamp, &mut plan);
             }
         }
         plan
     }
 
-    fn plan_folder(&mut self, links: &mut Links, scan: &Scan, look: &Looked, shown: &HashSet<&str>, stamp: i64, plan: &mut Plan) {
+    #[allow(clippy::too_many_arguments)]
+    fn plan_folder(&mut self, links: &mut Links, scan: &Scan, seen: &Seen, look: &Looked, shown: &HashSet<&str>, stamp: i64, plan: &mut Plan) {
         // where the folder is here
         let known = links.path_of(&look.uid).map(str::to_string);
         let here = match (&known, plan.planned.get(&look.uid)) {
@@ -1692,6 +1766,10 @@ impl PairRun<'_> {
             (None, Some(path)) => path.clone(),
             (None, None) => return, // (a folder that could not be given a place here)
         };
+        // (in a folder that was deleted here, and is not made again by this run)
+        if plan.left.iter().any(|top| links::at_or_below(&here, top)) {
+            return;
+        }
         let waits = |path: &str| self.changes.waiting_here.iter().any(|old| links::at_or_below(path, old));
         if scan.unknown(&here) || waits(&here) {
             if scan.unknown(&here) {
@@ -1723,7 +1801,7 @@ impl PairRun<'_> {
             let Some(name) = child.name.as_deref().filter(|name| names[name] == 1 && links::valid_name(name)) else { continue };
             let synced = if child.dir { !self.filter.excluded(name) } else { child.file && self.filter.wanted(OsStr::new(name)) };
             if synced {
-                self.plan_child(links, scan, look, &here, absent, first_look, child, name, stamp, plan);
+                self.plan_child(links, scan, seen, look, &here, absent, first_look, child, name, stamp, plan);
             }
         }
         if !absent {
@@ -1760,7 +1838,7 @@ impl PairRun<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn plan_child(&mut self, links: &mut Links, scan: &Scan, look: &Looked, here: &str, absent: bool, first_look: bool, child: &Remote, name: &str, stamp: i64, plan: &mut Plan) {
+    fn plan_child(&mut self, links: &mut Links, scan: &Scan, seen: &Seen, look: &Looked, here: &str, absent: bool, first_look: bool, child: &Remote, name: &str, stamp: i64, plan: &mut Plan) {
         let place = links::join(here, name);
         // new on Drive: a folder is made, a file is fetched
         let new = |plan: &mut Plan| {
@@ -1818,7 +1896,12 @@ impl PairRun<'_> {
         if scan.entries.get(&current).is_some_and(|local| local.dir == child.dir) {
             return;
         }
-        // gone from the local folder: what Drive still has is made or fetched again
+        // Gone from the local folder. Deleted here, with Drive still having
+        // it as it was here: it goes to Drive's trash.
+        if !absent && current == place && self.gone_here(links, scan, seen, look, here, &current, child, plan) {
+            return;
+        }
+        // else what Drive still has is made or fetched again
         if child.dir {
             if plan.absent.insert(child.uid.clone()) {
                 plan.steps.push(Step::Mkdir { uid: child.uid.clone() });
@@ -1826,6 +1909,202 @@ impl PairRun<'_> {
         } else {
             plan.fetch.push(Fetch::of(child, &look.uid, name));
         }
+    }
+
+    /// The remembered item at `current`, in the local folder `here`, is
+    /// gone from here, and Drive lists it as `child` where it was. True if
+    /// this run does not make or fetch it again: it was deleted here, and
+    /// goes to Drive's trash (or waits for the person's word on that).
+    /// False if it comes back from Drive: Drive's item is not what was
+    /// here, the person said to fetch it again, or deletions here are not
+    /// carried over to Drive.
+    #[allow(clippy::too_many_arguments)]
+    fn gone_here(&mut self, links: &mut Links, scan: &Scan, seen: &Seen, look: &Looked, here: &str, current: &str, child: &Remote, plan: &mut Plan) -> bool {
+        // (something of another kind at its place is not a deletion: it gets a name of its own, as before)
+        if !self.engine.config.trash_on_drive || scan.entries.contains_key(current) || fs::symlink_metadata(self.local_of(current)).is_ok() {
+            return false;
+        }
+        let Some(node) = links.get(current).cloned() else { return false };
+        let held = links.held_gone(current).cloned();
+        // (asked about the folder it lies in: that folder's answer is for all of it)
+        if held.as_ref().is_some_and(|item| item.path != current) {
+            return match held.and_then(|item| item.decision) {
+                Some(Decision::Keep) => false,
+                _ => {
+                    plan.left.insert(current.to_string());
+                    true
+                }
+            };
+        }
+        let decision = held.as_ref().and_then(|item| item.decision);
+        // the folder it was in is the one that was remembered?
+        let folder_known = here.is_empty()
+            || match (links.get(here), scan.entries.get(here)) {
+                (Some(known), Some(now)) => known.ino == 0 || known.ino == now.ino,
+                _ => false,
+            };
+        if decision.is_some() && !folder_known {
+            // (asked, and answered: it is the folder from now on)
+            if let (Some(known), Some(now)) = (links.get_mut(here), scan.entries.get(here)) {
+                known.ino = now.ino;
+            }
+        }
+        match decision {
+            Some(Decision::Keep) => return false, // (held until it is here again)
+            None if held.is_some() => {
+                plan.left.insert(current.to_string());
+                return true;
+            }
+            _ => {}
+        }
+        let as_it_was = if child.dir { Self::only_what_was_here(links, seen, &child.uid, current) } else { Self::file_as_it_was(&node, child, current) };
+        match as_it_was {
+            AsItWas::Yes => {}
+            AsItWas::No(why) => {
+                self.note("back", format!("{current} was deleted here, but {why}: it is fetched again"));
+                links.release(current);
+                return false;
+            }
+            AsItWas::Unknown(why) => {
+                self.note("back", format!("{current} was deleted here, but {why}: left for the next sync"));
+                plan.trouble.insert(look.uid.clone());
+                plan.left.insert(current.to_string());
+                return true;
+            }
+        }
+        plan.left.insert(current.to_string());
+        plan.gone.push(GoneHere {
+            uid: child.uid.clone(),
+            path: current.to_string(),
+            dir: child.dir,
+            files: links.files_at(current),
+            approved: decision == Some(Decision::Remove),
+            ask: !folder_known,
+        });
+        true
+    }
+
+    /// Whether Drive's file `child` is the one remembered as `node`, in the
+    /// version that was here.
+    fn file_as_it_was(node: &Node, child: &Remote, place: &str) -> AsItWas {
+        if node.dir || child.dir || !child.file {
+            return AsItWas::No(format!("Drive has something else at {place}"));
+        }
+        if node.changed == 0 {
+            return AsItWas::No(format!("{place} was not in step with Drive"));
+        }
+        // the version that was here, or, where that is not known, a file of its size
+        let same = if node.rev != 0 && !node.uid.is_empty() { node.rev == child.rev } else { child.size == Some(node.size) };
+        if same {
+            AsItWas::Yes
+        } else {
+            AsItWas::No(format!("Drive has a newer version of {place}"))
+        }
+    }
+
+    /// Whether the Drive folder `uid`, remembered at `path` and gone from
+    /// here, holds nothing but what was here: every item in it remembered,
+    /// every file in the version that was here. (What Drive lacks of it was
+    /// deleted on both sides.)
+    fn only_what_was_here(links: &Links, seen: &Seen, uid: &str, path: &str) -> AsItWas {
+        let mut open = vec![(uid.to_string(), path.to_string())];
+        while let Some((uid, path)) = open.pop() {
+            let Some(look) = seen.folders.get(&uid) else {
+                return AsItWas::Unknown(format!("{path} could not be looked through on Drive"));
+            };
+            for child in &look.children {
+                let Some(name) = child.name.as_deref() else {
+                    return AsItWas::No(format!("Drive has an item in {path} whose name cannot be read"));
+                };
+                let place = links::join(&path, name);
+                let Some(node) = links.get(&place).filter(|node| node.uid.is_empty() || node.uid == child.uid) else {
+                    return AsItWas::No(format!("Drive has {place}, which was not here"));
+                };
+                match (node.dir, child.dir) {
+                    (true, true) => open.push((child.uid.clone(), place)),
+                    (false, false) => {
+                        if let AsItWas::No(why) = Self::file_as_it_was(node, child, &place) {
+                            return AsItWas::No(why);
+                        }
+                    }
+                    _ => return AsItWas::No(format!("Drive has something else at {place}")),
+                }
+            }
+        }
+        AsItWas::Yes
+    }
+
+    /// Of what was deleted here: what goes to Drive's trash now, and what
+    /// is held and asked about first (more files at once than the limit).
+    fn settle_gone(&mut self, plan: &mut Plan) {
+        let found = std::mem::take(&mut plan.gone);
+        if found.is_empty() {
+            return;
+        }
+        let limit = self.engine.removal_limit;
+        let unasked: u64 = found.iter().filter(|item| !item.approved).map(|item| item.files.max(1)).sum();
+        if unasked > limit {
+            self.log(&format!("  {unasked} file(s) were deleted here: more than {limit} at once, so none is moved to Drive's trash until you say so"));
+        }
+        for item in found {
+            if item.approved || (unasked <= limit && !item.ask) {
+                plan.gone.push(item);
+                continue;
+            }
+            if item.ask && unasked <= limit {
+                self.log(&format!(
+                    "  {} is gone from a folder that is not the one that was synced before (was it replaced, or is its disk not connected?): it is not moved to Drive's trash until you say so",
+                    item.path
+                ));
+            }
+            plan.holds.push(HeldItem { path: item.path, dir: item.dir, files: item.files.max(1), gone_here: true, ..HeldItem::default() });
+        }
+    }
+
+    /// Moves to Drive's trash what was deleted here. Never deletes for
+    /// good: Drive keeps what is in its trash until it is emptied there.
+    fn trash_gone(&mut self, links: &mut Links, plan: &mut Plan) -> CliResult<()> {
+        let engine = self.engine;
+        for item in std::mem::take(&mut plan.gone) {
+            if engine.cancel.is_cancelled() {
+                return Err(CliError::Cancelled);
+            }
+            let above = Self::folder_id(links, links::parent_of(&item.path));
+            // (moved, forgotten or replaced meanwhile)
+            if links.get(&item.path).map(|node| node.uid.as_str()) != Some(item.uid.as_str()) {
+                continue;
+            }
+            // something is at its place again: it is not deleted here after all
+            if fs::symlink_metadata(self.local_of(&item.path)).is_ok() {
+                links.release(&item.path);
+                plan.trouble.insert(above);
+                continue;
+            }
+            match engine.cli.trash(&cli::uid_path(&item.uid)) {
+                Ok(()) => {}
+                // (Drive does not have it any more: deleted on both sides)
+                Err(CliError::Failed(text)) if cli::is_missing_node(&text) => {
+                    links.forget(&item.path);
+                    links.release(&item.path);
+                    continue;
+                }
+                Err(err) if fatal(&err) => return Err(err),
+                Err(err) => {
+                    self.error(format!("could not move {} to Drive's trash: {}", item.path, short(&err)));
+                    plan.trouble.insert(above);
+                    continue;
+                }
+            }
+            // (Drive's totals count what is in its trash too: they are what they were)
+            links.forget(&item.path);
+            links.release(&item.path);
+            self.changes.changed_drive = true;
+            self.changes.trashed_on_drive += item.files.max(1);
+            let what = if item.dir { format!(" (folder, {} file(s))", item.files) } else { String::new() };
+            self.note("to Drive's trash", format!("moved to Drive's trash (deleted here): {}{what}", item.path));
+            self.acted(recent::Action::Trashed, true, &item.path, None);
+        }
+        Ok(())
     }
 
     /// Whether the local file at `place`, which is `local`, has the content
@@ -2022,7 +2301,10 @@ impl PairRun<'_> {
         let said_yes = self.changes.approved.clone();
         let is_approved = |links: &Links, path: &str| links.get(path).is_some_and(|node| said_yes.contains(&node.uid));
         // (what waits for the person's word is left alone)
-        ask.retain(|path| !path.is_empty() && links.get(path).is_some_and(|node| !node.uid.is_empty()) && (is_approved(links, path) || !links.holds(path)));
+        // (… unless it is gone from here as well: nothing is here to remove)
+        ask.retain(|path| {
+            !path.is_empty() && links.get(path).is_some_and(|node| !node.uid.is_empty()) && (is_approved(links, path) || !links.holds(path) || links.held_gone(path).is_some())
+        });
         if ask.is_empty() {
             return Ok(removal);
         }
@@ -2071,14 +2353,14 @@ impl PairRun<'_> {
             }
         }
         // more at once than is removed without asking?
-        let unasked: u64 = tops.iter().filter(|(path, _)| !is_approved(links, path)).map(|(path, _)| links.files_at(path)).sum();
+        let unasked: u64 = tops.iter().filter(|(path, _)| !is_approved(links, path) && links.held_gone(path).is_none()).map(|(path, _)| links.files_at(path)).sum();
         let limit = engine.removal_limit;
         if unasked > limit {
             self.log(&format!("  Drive no longer has {unasked} file(s) that are here: more than {limit} at once, so none is removed until you say so"));
         }
         let mut go = Vec::new();
         for (path, how) in tops {
-            if is_approved(links, &path) || unasked <= limit {
+            if is_approved(links, &path) || unasked <= limit || links.held_gone(&path).is_some() {
                 go.push((path, how));
             } else if let Some(node) = links.get(&path) {
                 plan.holds.push(HeldItem { dir: node.dir, files: links.files_at(&path), proven: true, path, ..HeldItem::default() });
@@ -2555,18 +2837,29 @@ impl PairRun<'_> {
     /// Holds what the plan found to hold, and tells about it.
     fn hold_all(&mut self, links: &mut Links, plan: &mut Plan, now: i64) {
         let before = links.held.len();
-        let mut files = 0;
+        let (mut files, mut gone) = (0, 0);
         for item in std::mem::take(&mut plan.holds) {
             if !links.holds(&item.path) {
-                files += item.files.max(1);
+                match item.gone_here {
+                    true => gone += item.files.max(1),
+                    false => files += item.files.max(1),
+                }
             }
             links.hold(item, now);
         }
-        self.changes.held_new += files;
+        self.changes.held_new += files + gone;
+        self.changes.held_new_gone += gone;
         if links.held.len() > before && !self.engine.dry_run {
-            self.log(&format!(
-                "  {files} file(s) here are not on Drive any more. They are neither removed nor uploaded until you decide: see “proton-drive-sync changes”, or the Activity page of the window"
-            ));
+            if files > 0 {
+                self.log(&format!(
+                    "  {files} file(s) here are not on Drive any more. They are neither removed nor uploaded until you decide: see “proton-drive-sync changes”, or the Activity page of the window"
+                ));
+            }
+            if gone > 0 {
+                self.log(&format!(
+                    "  {gone} file(s) that were deleted here are still on Drive. They are neither moved to Drive's trash nor fetched again until you decide: see “proton-drive-sync changes”, or the Activity page of the window"
+                ));
+            }
         }
     }
 
@@ -2902,10 +3195,18 @@ impl PairRun<'_> {
             let files = links.files_at(&path);
             self.note("removed", format!("move to the trash ({how}): {path} ({files} file(s), each only if it did not change here)"));
         }
+        for item in &plan.gone {
+            any = true;
+            self.note("to Drive's trash", format!("move to Drive's trash (deleted here): {} ({} file(s))", item.path, item.files));
+        }
         let held: Vec<HeldItem> = plan.holds.to_vec();
         for item in &held {
             any = true;
-            let why = if item.proven { "deleted on Drive, more at once than the limit" } else { "here, and not on Drive" };
+            let why = match (item.gone_here, item.proven) {
+                (true, _) => "deleted here, and still on Drive",
+                (_, true) => "deleted on Drive, more at once than the limit",
+                _ => "here, and not on Drive",
+            };
             self.note("held", format!("hold and ask ({why}): {} ({} file(s))", item.path, item.files.max(1)));
         }
         for item in held {
@@ -2932,6 +3233,7 @@ impl PairRun<'_> {
             (c.renamed_here, "renamed or moved here as on Drive"),
             (c.renamed_on_drive, "renamed or moved on Drive as here"),
             (c.trashed, "moved to the trash (deleted on Drive)"),
+            (c.trashed_on_drive as usize, "moved to Drive's trash (deleted here)"),
             (c.kept, "kept, and sent to Drive again"),
         ] {
             if count > 0 {

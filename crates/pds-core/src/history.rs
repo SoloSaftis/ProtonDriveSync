@@ -32,6 +32,8 @@ pub struct Entry {
     pub renamed: u32,
     /// Local files moved to the trash because they were deleted on Drive.
     pub removed: u32,
+    /// Files moved to Drive's trash because they were deleted here.
+    pub trashed_on_drive: u32,
     /// Files that wait for the person's decision.
     pub held: u32,
 }
@@ -54,6 +56,7 @@ impl Entry {
                 (self.fetched, "file(s) downloaded"),
                 (self.renamed, "renamed or moved"),
                 (self.removed, "moved to the trash (deleted on Drive)"),
+                (self.trashed_on_drive, "moved to Drive's trash (deleted here)"),
                 (self.held, "file(s) wait for your decision"),
             ] {
                 if count > 0 {

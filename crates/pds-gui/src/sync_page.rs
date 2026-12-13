@@ -302,7 +302,10 @@ fn what_happened(item: &recent::Item) -> (&'static str, String) {
             let from = item.was.parent().map(paths::display_path).unwrap_or_default();
             (icons::RENAMED_ICON, format!("{} (from: {from})", here_or_there("Moved here, as on Proton Drive", "Moved on Proton Drive, as here")))
         }
-        recent::Action::Trashed => (icons::TRASHED_ICON, "Moved to the trash here: it is no longer on Proton Drive".to_string()),
+        recent::Action::Trashed => (
+            icons::TRASHED_ICON,
+            here_or_there("Moved to the trash here: it is no longer on Proton Drive", "Moved to Proton Drive’s trash: it was deleted here"),
+        ),
     }
 }
 
@@ -333,7 +336,7 @@ fn file_row(item: &recent::Item, columns: &Columns) -> gtk::ListBoxRow {
             let from = item.was.parent().and_then(|dir| dir.file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             format!("moved from {from}")
         }
-        recent::Action::Trashed => "moved to the trash".to_string(),
+        recent::Action::Trashed => if item.uploaded { "to Drive’s trash" } else { "moved to the trash" }.to_string(),
     };
     let name = gtk::Label::builder().xalign(0.0).hexpand(true).tooltip_text(&place).build();
     if aside.is_empty() {
@@ -394,6 +397,7 @@ struct Inner {
     problems: gtk::Box,
     problems_text: gtk::Label,
     held_notice: Rc<held::Notice>,
+    gone_notice: Rc<held::Notice>,
     dolphin_notice: gtk::Box,
     files: gtk::ListBox,
     files_stack: gtk::Stack,
@@ -501,11 +505,13 @@ impl SyncPage {
             .margin_end(24)
             .css_classes(["pd-activity"])
             .build();
-        let held_notice = held::Notice::new(ctx);
+        let held_notice = held::Notice::new(ctx, held::Kind::NotOnDrive);
+        let gone_notice = held::Notice::new(ctx, held::Kind::GoneHere);
         activity.append(&header);
         activity.append(&progress);
         activity.append(&problems);
         activity.append(&held_notice.widget);
+        activity.append(&gone_notice.widget);
         activity.append(&dolphin_notice);
         let table = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(true).build();
         table.append(&head);
@@ -527,9 +533,9 @@ impl SyncPage {
             .title("Synced folders")
             .description(
                 "New files are downloaded from Drive and local changes are uploaded. In a folder that syncs both ways, \
-                 what is renamed or moved on one side is renamed or moved on the other, and a file deleted on Drive \
-                 is moved to the trash here if it did not change here. A file deleted only here comes back from Drive, \
-                 and a file changed only on Drive is not pulled over an existing local copy.",
+                 what is renamed or moved on one side is renamed or moved on the other, a file deleted on Drive \
+                 is moved to the trash here if it did not change here, and a file deleted here is moved to Drive’s trash \
+                 if Drive still has it as it was here. A file changed only on Drive is not pulled over an existing local copy.",
             )
             .header_suffix(&add_button)
             .build();
@@ -560,6 +566,7 @@ impl SyncPage {
             problems,
             problems_text,
             held_notice,
+            gone_notice,
             dolphin_notice,
             files,
             files_stack,
@@ -651,8 +658,9 @@ impl SyncPage {
     /// Opens the list of the files that wait for a decision, if any do.
     pub fn show_held_list(&self) {
         let held = held::read(&pds_core::config::Config::load());
-        if !held.is_empty() {
-            held::show_list(&self.0.ctx, &held);
+        // (one list for each kind of question: the first that has any)
+        if let Some(kind) = held::Kind::ALL.into_iter().find(|kind| !kind.of(&held).is_empty()) {
+            held::show_list(&self.0.ctx, &held, kind);
         }
     }
 
@@ -714,6 +722,7 @@ impl SyncPage {
         inner.problems.set_visible(!errors.is_empty());
         inner.problems_text.set_label(&errors.iter().map(|e| e.lines().next().unwrap_or("")).collect::<Vec<_>>().join("\n"));
         inner.held_notice.show(&snapshot.held);
+        inner.gone_notice.show(&snapshot.held);
         inner.dolphin_notice.set_visible(snapshot.old_dolphins > 0);
 
         let old = inner.shown.borrow().clone();

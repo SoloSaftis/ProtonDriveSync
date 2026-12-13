@@ -685,9 +685,11 @@ fn same_folder(links: &Links, scan: &Scan, old: &str, new: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Decision {
-    /// Move it to the trash here.
+    /// Move it to the trash here. (Deleted here, see
+    /// [`HeldItem::gone_here`]: move it to Drive's trash.)
     Remove,
-    /// Keep it here and send it to Drive again.
+    /// Keep it here and send it to Drive again. (Deleted here: fetch it
+    /// from Drive again.)
     Keep,
 }
 
@@ -695,6 +697,12 @@ pub enum Decision {
 /// not remove on its own: because nothing proves it was deleted there (it
 /// was found missing the first time its Drive folder was looked at), or
 /// because Drive deleted more at once than the limit in the settings.
+///
+/// With `gone_here`, the other way round: an item that was deleted here
+/// while Drive still has it, and that a sync did not move to Drive's trash
+/// on its own (more were deleted here at once than the limit, or the folder
+/// it was in is not the one remembered). Nothing is here then: `size`,
+/// `mtime` and `ino` are not used.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HeldItem {
@@ -710,6 +718,11 @@ pub struct HeldItem {
     pub size: u64,
     pub mtime: i64,
     pub ino: u64,
+    /// Deleted here, and still on Drive. The decisions then mean:
+    /// [`Decision::Remove`] moves Drive's item to Drive's trash,
+    /// [`Decision::Keep`] fetches it from Drive again.
+    #[serde(skip_serializing_if = "is_false")]
+    pub gone_here: bool,
     /// What the person decided, until it could be carried out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<Decision>,
@@ -719,6 +732,12 @@ impl Links {
     /// True if `path`, or a folder it lies in, is held.
     pub fn holds(&self, path: &str) -> bool {
         self.held.iter().any(|item| at_or_below(path, &item.path))
+    }
+
+    /// The held item that says `path`, or a folder it lies in, was deleted
+    /// here while Drive still has it.
+    pub fn held_gone(&self, path: &str) -> Option<&HeldItem> {
+        self.held.iter().find(|item| item.gone_here && at_or_below(path, &item.path))
     }
 
     /// Holds an item, unless it or a folder it lies in is held already.

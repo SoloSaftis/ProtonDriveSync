@@ -25,11 +25,14 @@ Commands:
                                sync would rename, move, remove, fetch and send, and
                                changes nothing.
   status [--json]              Show the state of each synced folder.
-  changes [--pair ID]          Show the files that are here and no longer on Proton
-                               Drive, and wait for your decision.
-  changes remove [PATH...]     Move them to the trash here at the next sync: all of
-                               them, or only those at the paths given (as listed).
-  changes keep [PATH...]       Keep them: they are uploaded to Drive again.
+  changes [--pair ID]          Show the files that wait for your decision: files that
+                               are here and no longer on Proton Drive, and files that
+                               were deleted here (many at once) and are still on Drive.
+  changes remove [PATH...]     At the next sync, move them to the trash: here for files
+                               no longer on Drive, Drive's trash for files deleted here.
+                               All of them, or only those at the paths given (as listed).
+  changes keep [PATH...]       Keep them: files no longer on Drive are uploaded again,
+                               files deleted here are fetched from Drive again.
   pause                        Pause syncing: end the run in progress, skip automatic
                                runs and show the folders as paused (what Pause sync
                                and Quit in the tray do). Also: stop.
@@ -281,12 +284,16 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
 fn held_line(pair: &Pair, item: &HeldItem) -> String {
     let what = if item.dir {
         format!("folder with {} file(s)", item.files)
-    } else if item.proven {
+    } else if item.proven || item.gone_here {
         "file".to_string()
     } else {
         format!("file, {}, last changed {}", util::format_size(Some(item.size)), local_time(item.mtime / 1_000_000_000))
     };
-    let why = if item.proven { "deleted on Drive" } else { "not on Drive" };
+    let why = match (item.gone_here, item.proven) {
+        (true, _) => "deleted here, still on Drive",
+        (_, true) => "deleted on Drive",
+        _ => "not on Drive",
+    };
     format!("    {}  ({what}; {why})\n      {}", item.path, paths::display_path(&pair.local_path().join(&item.path)))
 }
 
@@ -334,7 +341,7 @@ fn cmd_changes(args: &[String]) -> Result<ExitCode, String> {
 
     let Some(decision) = decision else {
         // what waits, and what was answered and waits for the next sync
-        let (mut waiting, mut answered) = (0u64, 0usize);
+        let (mut waiting, mut waiting_gone, mut answered) = (0u64, 0u64, 0usize);
         for pair in &pairs {
             let state = pair.state_dir();
             let items = links::undecided(&state);
@@ -343,17 +350,35 @@ fn cmd_changes(args: &[String]) -> Result<ExitCode, String> {
             if items.is_empty() {
                 continue;
             }
-            let files: u64 = items.iter().map(|item| item.files.max(1)).sum();
+            let count = |gone: bool| items.iter().filter(|item| item.gone_here == gone).map(|item| item.files.max(1)).sum::<u64>();
+            let (files, gone) = (count(false), count(true));
             waiting += files;
+            waiting_gone += gone;
             println!("{} ↔ {}", paths::display_path(&pair.local_path()), pair.remote);
             match files {
+                0 => {}
                 1 => println!("  1 file here is no longer on Proton Drive, and is neither removed nor uploaded until you decide:"),
                 n => println!("  {n} files here are no longer on Proton Drive, and are neither removed nor uploaded until you decide:"),
             }
-            for item in &items {
+            for item in items.iter().filter(|item| !item.gone_here) {
                 println!("{}", held_line(pair, item));
             }
-            if items.iter().any(|item| !item.proven) {
+            match gone {
+                0 => {}
+                1 => println!("  1 file was deleted here and is still on Proton Drive. It is neither moved to Drive's trash nor fetched again until you decide:"),
+                n => println!("  {n} files were deleted here and are still on Proton Drive. They are neither moved to Drive's trash nor fetched again until you decide:"),
+            }
+            for item in items.iter().filter(|item| item.gone_here) {
+                println!("{}", held_line(pair, item));
+            }
+            if gone > 0 {
+                println!(
+                    "  “deleted here, still on Drive”: more files were deleted here at once than go to Drive's trash without asking ({}),",
+                    config.removal_limit
+                );
+                println!("  or the folder they were in is not the one that was synced before.");
+            }
+            if items.iter().any(|item| !item.proven && !item.gone_here) {
                 println!("  “not on Drive”: the file was here at the last complete sync, and Drive does not have it now. Most likely it was");
                 println!("  deleted on Drive (on the web, or by another device) before this program began to remember deletions.");
             }
@@ -365,13 +390,25 @@ fn cmd_changes(args: &[String]) -> Result<ExitCode, String> {
             }
             println!();
         }
-        if waiting == 0 {
+        if waiting + waiting_gone == 0 {
             println!("Nothing waits for your decision.");
-        } else {
-            println!("To move what is listed to the trash here (the desktop's trash, from where it can be put back):");
+        }
+        if waiting > 0 {
+            println!("To move what is here and no longer on Drive to the trash here (the desktop's trash, from where it can be put back):");
             println!("  proton-drive-sync changes remove");
             println!("To keep it here and upload it to Proton Drive again:");
             println!("  proton-drive-sync changes keep");
+        }
+        if waiting_gone > 0 {
+            println!("To move what was deleted here to Proton Drive's trash (from where it can be put back; nothing is deleted for good):");
+            println!("  proton-drive-sync changes remove");
+            println!("To fetch it from Proton Drive again:");
+            println!("  proton-drive-sync changes keep");
+        }
+        if waiting > 0 && waiting_gone > 0 {
+            println!("Both kinds are listed: give the paths to answer for one kind only.");
+        }
+        if waiting + waiting_gone > 0 {
             println!("To decide about a part of it only, add the paths as listed above (in quotes if they have spaces).");
         }
         if answered > 0 {
@@ -403,6 +440,23 @@ fn cmd_changes(args: &[String]) -> Result<ExitCode, String> {
         let list: Vec<String> = unknown.iter().map(|path| format!("“{path}”")).collect();
         return Err(format!("not waiting for a decision: {} (see: proton-drive-sync changes). Nothing was decided.", list.join(", ")));
     }
+    // what the answer is for: items that are here and not on Drive, and items that were deleted here
+    let (mut there, mut here) = (0usize, 0usize);
+    for (pair, paths) in &chosen {
+        if given.is_empty() || !paths.is_empty() {
+            for item in links::undecided(&pair.state_dir()).iter().filter(|item| paths.is_empty() || paths.contains(&item.path)) {
+                match item.gone_here {
+                    true => here += 1,
+                    false => there += 1,
+                }
+            }
+        }
+    }
+    if given.is_empty() && there > 0 && here > 0 {
+        return Err("two kinds of items wait: files that are here and no longer on Drive, and files that were deleted here and are still on Drive. \
+                    One answer means something else for each: give the paths it is for (see: proton-drive-sync changes). Nothing was decided."
+            .into());
+    }
     let mut count = 0;
     for (pair, paths) in &chosen {
         if given.is_empty() || !paths.is_empty() {
@@ -413,9 +467,17 @@ fn cmd_changes(args: &[String]) -> Result<ExitCode, String> {
         println!("Nothing waits for your decision.");
         return Ok(ExitCode::SUCCESS);
     }
-    match decision {
-        Decision::Remove => println!("{count} item(s) are moved to the trash here by the next sync, each only if it did not change since."),
-        Decision::Keep => println!("{count} item(s) stay here, and the next sync uploads them to Proton Drive again."),
+    if there > 0 {
+        match decision {
+            Decision::Remove => println!("{there} item(s) are moved to the trash here by the next sync, each only if it did not change since."),
+            Decision::Keep => println!("{there} item(s) stay here, and the next sync uploads them to Proton Drive again."),
+        }
+    }
+    if here > 0 {
+        match decision {
+            Decision::Remove => println!("{here} item(s) that were deleted here are moved to Proton Drive's trash by the next sync, each only if Drive still has it as it was here."),
+            Decision::Keep => println!("{here} item(s) that were deleted here are fetched from Proton Drive again by the next sync."),
+        }
     }
     println!("The next sync does it; start one now with: proton-drive-sync sync");
     Ok(ExitCode::SUCCESS)

@@ -36,9 +36,10 @@ out like Proton Drive's Windows and macOS apps.
   usually within a minute.
 - **Follows renames, moves and deletions.** Rename or move a file or folder
   on Drive or on this computer, and the other side follows. Delete a file on
-  Drive, and the copy on this computer goes to its trash, where you can get
-  it back. Nothing is removed that changed here, and when the app cannot be
-  sure, it asks you first.
+  Drive, and the copy on this computer goes to its trash; delete it on this
+  computer, and the copy on Drive goes to Drive's trash. Either way you can
+  get it back. Nothing is removed that changed on the other side, nothing is
+  ever deleted for good, and when the app cannot be sure, it asks you first.
 - **Answers "is everything synced?" at a glance.** The top of the Activity
   page, the sidebar, the tray and `proton-drive-sync status` say either
   **Everything is synced** or **Not synced yet** / **Not synced**, and why
@@ -76,6 +77,13 @@ out like Proton Drive's Windows and macOS apps.
 
 December 2026:
 
+- **Deleting on this computer moves the file to Drive's trash.** Before, a
+  file you deleted here was downloaded again. Now it goes to the trash on
+  Proton Drive, like in Proton's own apps, and you can put it back from the
+  **Trash** page. It only goes if Drive still has it as it was here, and the
+  app asks first when many files are gone at once. See
+  [Renames, moves and deletions](#renames-moves-and-deletions);
+  **Settings → Renames, moves and deletions** can switch it off.
 - **Changes are synced at once.** A small background program, the watcher,
   starts a sync a few seconds after you save, rename, move or delete
   something in a synced folder. With the new, optional events helper, what
@@ -241,7 +249,7 @@ window. The helper is for 64-bit Intel and AMD computers.
 | **Photos** | Your photo timeline and albums; download and upload photos. The days show at once; a day's previews are made as you open it. |
 | **Shared with me** | Files others share with you, and invitations to accept or decline. The list shows at once. |
 | **Trash** | Restore, delete permanently, empty the trash. |
-| **Settings** | How often to sync, syncing at once when something changes (and the events helper: turn on, sign in, turn off), notifications, tray icon at login, renames, moves and deletions (on or off, and how many files go to the trash without asking), the window's title bar, where downloads go, the CLI. |
+| **Settings** | How often to sync, syncing at once when something changes (and the events helper: turn on, sign in, turn off), notifications, tray icon at login, renames, moves and deletions (on or off, whether deleting here moves the file to Drive's trash, and how many files go to a trash without asking), the window's title bar, where downloads go, the CLI. |
 | **Help** | Proton's guides, the log folder, and diagnostic info to copy into a bug report. |
 | **Your account** (bottom of the sidebar) | A menu with **Account and storage** (who is signed in, storage used, type your plan's size, sign out), **About**, Open Drive in the browser, Sign out and Quit. |
 
@@ -268,7 +276,9 @@ shows its own state.
 
 **Your decision is needed** (with the paused mark) means: files here are no
 longer on Drive, and the app asks whether to move them to the trash or keep
-them. Nothing happens to them until you answer on the Activity page.
+them; or many files were deleted here at once, and the app asks whether to
+move them to Drive's trash or get them back. Nothing happens to them until
+you answer on the Activity page.
 
 Pausing (or quitting, logging out, an update) stops a sync before it
 finishes. That is not an error: **Recent runs** says "Stopped before it
@@ -408,9 +418,10 @@ ways, the app remembers which file here is which item on Drive. From then on:
 | Rename or move a file or folder **on Drive** | Renames or moves it here. Nothing is downloaded again. |
 | Delete a file or folder **on Drive** (into its trash, or for good) | Moves the copy here to the trash of this computer, if it is still what Drive had. |
 | Restore it from **Drive's trash** | Downloads it again. |
-| Delete a file **on this computer** only | Downloads it again from Drive. To delete it for good, delete it on Drive (in **My files** or on drive.proton.me). |
+| Delete a file or folder **on this computer** | Moves it to **Drive's trash**, if Drive still has it as it was here. Nothing is downloaded again. |
+| Restore it from **Drive's trash** (the **Trash** page, or drive.proton.me) | Downloads it again. |
 
-What is removed, and what never is:
+What is removed here when you delete on Drive, and what never is:
 
 - A file goes to the **trash of this computer**, never away for good: you
   can put it back from there.
@@ -432,6 +443,39 @@ What is removed, and what never is:
 - Two different files of one name, made on both sides at the same time, are
   both kept: the one here gets "(kept apart *date*)" in its name and is
   uploaded as well.
+
+What goes to Drive's trash when you delete on this computer, and what never
+does:
+
+- A file or folder goes to **Drive's trash**, never away for good. Drive
+  keeps what is in its trash until you empty it or delete the item there;
+  the app never does either on its own. Put it back from the **Trash** page
+  or on drive.proton.me, and the next sync downloads it again.
+- Only what Drive still has as it was here. If the file got a newer version
+  on Drive since the last sync, or a folder you deleted here got something
+  new on Drive, it is not trashed: it is downloaded again, so you see what
+  changed before you delete it. The same goes for a folder that holds
+  something on Drive that was never on this computer: a Proton Docs
+  document, a folder or file with a name you skip. Delete such a folder on
+  Drive (in **My files** or on drive.proton.me).
+- Only what is really gone from the synced folder. If a folder cannot be
+  read, nothing in it counts as deleted. If the synced folder itself is not
+  the folder that was synced before and is empty (replaced, or its disk is
+  not connected), the sync stops and changes nothing.
+- **When many files are gone at once, it asks you.** When more than 100
+  files were deleted here since the last sync (the same number as above, in
+  **Settings**), none goes to Drive's trash, and none is downloaded again:
+  the Activity page lists them with **Move to Proton Drive's trash** and
+  **Get back from Proton Drive** (from a terminal:
+  `proton-drive-sync changes`). It asks the same when files are gone from a
+  folder inside the synced folder that is not the one that was synced
+  before.
+- It needs a folder that syncs both ways, with **Sync renames, moves and
+  deletions** on. **Settings → Renames, moves and deletions → Deleting here
+  moves it to Proton Drive's trash** switches only this off; a file deleted
+  here is then downloaded again, as it was before.
+- Moving a file out of the synced folder, or into a folder in it that is
+  not synced, counts as deleting it here.
 
 The first sync after this feature arrived looks through every Drive folder
 once, to learn which file is which item. With thousands of folders that can
@@ -508,6 +552,16 @@ that are done turn green while the rest is still going; files that were
 already on this computer turn green once their folder has been compared with
 Drive, which happens before the downloads. Pausing or restarting doesn't lose
 progress.
+
+**A file I deleted on this computer came back.** Then Drive had a newer
+version of it than the one that was here, or its folder syncs one way only,
+or **Deleting here moves it to Proton Drive's trash** is off in the
+settings. In the first case the sync log (**Help** opens its folder) has a
+line "… was deleted here, but Drive has a newer version of …".
+Delete it again once the newer version is here, and it goes to Drive's trash.
+
+**I deleted something on this computer by mistake.** It is in Drive's trash:
+open the **Trash** page, restore it, and the next sync downloads it again.
 
 **A file I deleted on Drive is still on this computer.** A sync moves it to
 the trash here when its folder syncs both ways and the file is still what

@@ -132,12 +132,18 @@ pub struct Config {
     pub parallel_checks: u32,
     /// The most local files one sync moves to the trash on its own because
     /// they were deleted on Drive. When Drive deleted more than that since
-    /// the last sync, none is removed until the person says so.
+    /// the last sync, none is removed until the person says so. The same
+    /// limit holds the other way: when more files than that were deleted
+    /// here, none goes to Drive's trash until the person says so.
     pub removal_limit: u32,
     /// Sync what was deleted, renamed or moved (folder pairs that sync both
     /// ways). Off: as before, nothing is ever renamed, moved or removed, and
     /// a file that is on one side only is copied to the other.
     pub sync_moves_and_deletions: bool,
+    /// A file or folder deleted here goes to Drive's trash (where renames,
+    /// moves and deletions are synced), if Drive still has it as it was
+    /// here. Off: it is fetched from Drive again, as before.
+    pub trash_on_drive: bool,
     /// Path of the events helper (see [`crate::events`]), which tells what
     /// changed on Drive within seconds; empty = not used, and a sync finds
     /// changes by looking at Drive as before.
@@ -167,6 +173,7 @@ impl Default for Config {
             parallel_checks: PARALLEL_CHECKS_DEFAULT,
             removal_limit: REMOVAL_LIMIT_DEFAULT,
             sync_moves_and_deletions: true,
+            trash_on_drive: true,
             events_path: String::new(),
             watch: true,
             title_bar: TitleBar::Auto,

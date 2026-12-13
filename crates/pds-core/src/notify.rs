@@ -66,16 +66,24 @@ pub fn failure_notice(detail: &str, auth_expired: bool) -> Notice {
     }
 }
 
-/// What to tell the user when a sync found files that are here and no longer
-/// on Drive, and holds them until the person decides.
-pub fn held_notice(files: u32) -> Notice {
-    let body = match files {
+/// What to tell the user when a sync found files that it holds until the
+/// person decides: `files` that are here and no longer on Drive, and `gone`
+/// that were deleted here and are still on Drive.
+pub fn held_notice(files: u32, gone: u32) -> Notice {
+    let there = match files {
+        0 => String::new(),
         1 => "1 file here is no longer on Proton Drive. Open Proton Drive Sync to move it to the trash or keep it.".to_string(),
         n => format!("{n} files here are no longer on Proton Drive. Open Proton Drive Sync to move them to the trash or keep them."),
     };
+    let here = match gone {
+        0 => String::new(),
+        1 => "1 file was deleted on this computer and is still on Proton Drive. Open Proton Drive Sync to move it to Drive's trash or get it back.".to_string(),
+        n => format!("{n} files were deleted on this computer and are still on Proton Drive. Open Proton Drive Sync to move them to Drive's trash or get them back."),
+    };
+    let body = [there, here].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
     Notice {
         summary: "Proton Drive Sync needs your decision".to_string(),
-        key: format!("held:{files}"),
+        key: format!("held:{files}:{gone}"),
         body,
         urgency: "normal",
         icon: "dialog-question",
@@ -149,8 +157,11 @@ mod tests {
         assert_eq!(n.body.chars().count(), 160);
         assert!(n.body.ends_with("..."));
         assert_eq!(failure_notice("", false).body, "Open Proton Drive Sync to see the details.");
-        assert!(held_notice(1).body.starts_with("1 file here is no longer on Proton Drive."));
-        assert!(held_notice(3).body.starts_with("3 files here are no longer on Proton Drive."));
+        assert!(held_notice(1, 0).body.starts_with("1 file here is no longer on Proton Drive."));
+        assert!(held_notice(3, 0).body.starts_with("3 files here are no longer on Proton Drive."));
+        assert!(held_notice(3, 0).body.ends_with("or keep them."));
+        assert_eq!(held_notice(0, 1).body, "1 file was deleted on this computer and is still on Proton Drive. Open Proton Drive Sync to move it to Drive's trash or get it back.");
+        assert!(held_notice(2, 150).body.contains("or keep them. 150 files were deleted on this computer and are still on Proton Drive."));
     }
 
     #[test]

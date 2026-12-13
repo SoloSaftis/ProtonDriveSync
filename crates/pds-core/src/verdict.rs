@@ -23,9 +23,10 @@ pub struct Verdict {
     pub detail: String,
     /// Files and empty folders here that are not on Drive yet.
     pub waiting: usize,
-    /// Files here that are no longer on Drive and wait for the person's
-    /// decision: moved to the trash, or kept and sent again. (Asked on the
-    /// Activity page of the window, and by `proton-drive-sync changes`.)
+    /// Files that wait for the person's decision: here and no longer on
+    /// Drive (moved to the trash, or kept and sent again), or deleted here
+    /// and still on Drive (moved to Drive's trash, or fetched again). (Asked
+    /// on the Activity page of the window, and by `proton-drive-sync changes`.)
     pub held: u64,
     /// When the synced folders were last all checked with Drive (the oldest
     /// of their last completed syncs).
@@ -137,6 +138,8 @@ pub fn check(config: &Config, state_dir: &Path, now: i64) -> Verdict {
     let running = engine::is_running(state_dir);
     let (mut waiting, mut failed, mut never) = (0usize, false, 0usize);
     let mut held = 0u64;
+    // (of them: deleted here, and still on Drive)
+    let mut held_gone = 0u64;
     let mut first = FirstSync::default();
     let mut last_complete = Some(i64::MAX);
     let mut folders = BTreeMap::new();
@@ -145,11 +148,13 @@ pub fn check(config: &Config, state_dir: &Path, now: i64) -> Verdict {
         let root = status::read_root(&state).filter(|r| r.path == clean(&pair.local_path()));
         let completed = util::mtime_secs(&state.join("last-success"));
         last_complete = last_complete.zip(completed).map(|(a, b)| a.min(b));
-        let pair_held = match config.follows_changes(pair) {
-            true => links::undecided(&state).iter().map(|item| item.files.max(1)).sum::<u64>(),
-            false => 0,
+        let undecided = match config.follows_changes(pair) {
+            true => links::undecided(&state),
+            false => Vec::new(),
         };
+        let pair_held = undecided.iter().map(|item| item.files.max(1)).sum::<u64>();
         held += pair_held;
+        held_gone += undecided.iter().filter(|item| item.gone_here).map(|item| item.files.max(1)).sum::<u64>();
         let Some(root) = root else {
             never += 1; // never run, or the folder was changed since
             first.unknown = true;
@@ -204,14 +209,21 @@ pub fn check(config: &Config, state_dir: &Path, now: i64) -> Verdict {
         };
         (true, "Everything is synced", format!("All files here are on Proton Drive.{now_doing}"))
     };
-    // What is here and no longer on Drive, and waits for the person's word.
+    // What waits for the person's word: here and no longer on Drive, or deleted here and still on Drive.
     let (synced, headline, detail) = match held {
         0 => (synced, headline.to_string(), detail),
         _ => {
-            let ask = match held {
+            let there = match held - held_gone {
+                0 => String::new(),
                 1 => "1 file here is no longer on Proton Drive and waits for your decision: move it to the trash, or keep it and upload it again.".to_string(),
                 n => format!("{n} files here are no longer on Proton Drive and wait for your decision: move them to the trash, or keep them and upload them again."),
             };
+            let here = match held_gone {
+                0 => String::new(),
+                1 => "1 file was deleted here, is still on Proton Drive and waits for your decision: move it to Proton Drive's trash, or get it back.".to_string(),
+                n => format!("{n} files were deleted here, are still on Proton Drive and wait for your decision: move them to Proton Drive's trash, or get them back."),
+            };
+            let ask = [there, here].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
             if synced {
                 (false, HELD_HEADLINE.to_string(), format!("{ask} Everything else is synced."))
             } else {
@@ -372,6 +384,16 @@ mod tests {
         let v = check(&config, &state, now);
         assert_eq!((v.synced, v.headline.as_str(), v.held, v.waiting), (false, "Not synced", 5, 1));
         assert!(v.detail.ends_with("Also: 5 files here are no longer on Proton Drive and wait for your decision: move them to the trash, or keep them and upload them again."), "{}", v.detail);
+        // files that were deleted here and are still on Drive are asked about in their own words
+        let gone = links::HeldItem { path: "Album".into(), dir: true, files: 120, gone_here: true, ..links::HeldItem::default() };
+        links::Held { items: vec![gone.clone()], found: now }.save(&state).unwrap();
+        let v = check(&config, &state, now);
+        assert_eq!(v.held, 120);
+        assert!(v.detail.ends_with("Also: 120 files were deleted here, are still on Proton Drive and wait for your decision: move them to Proton Drive's trash, or get them back."), "{}", v.detail);
+        let one = links::HeldItem { path: "Old/x.txt".into(), files: 1, size: 3, ..links::HeldItem::default() };
+        links::Held { items: vec![one, gone], found: now }.save(&state).unwrap();
+        let v = check(&config, &state, now);
+        assert!(v.held == 121 && v.detail.contains("Also: 1 file here is no longer on Proton Drive and waits for your decision") && v.detail.contains("upload it again. 120 files were deleted here,"), "{}", v.detail);
         links::Held::default().save(&state).unwrap();
         assert!(!state.join(status::HELD_PATHS).exists());
         fs::remove_file(local.join("new.txt")).unwrap();

@@ -16,13 +16,16 @@
 //! Once a folder pair that syncs both ways has synced completely, another
 //! pass takes the place of the download pass (see [`changes`]): it remembers
 //! which local file is which item on Drive, and so it also syncs renames and
-//! moves (both ways) and what was deleted on Drive (the local copy goes to
-//! the desktop's trash). A pair that syncs one way only keeps the two passes
+//! moves (both ways), what was deleted on Drive (the local copy goes to
+//! the desktop's trash) and what was deleted here (Drive's copy goes to
+//! Drive's trash). A pair that syncs one way only keeps the two passes
 //! above.
 //!
 //! Not handled: a file edited only on Drive is not pulled over an existing
-//! local copy (the official CLI cannot do it), and a file deleted here is
-//! not deleted on Drive (it is fetched again).
+//! local copy (the official CLI cannot do it). Where the pass above does
+//! not run (a pair that syncs one way, or with renames, moves and deletions
+//! switched off), a file deleted here is not deleted on Drive: it is
+//! fetched again.
 //!
 //! Safety: an interrupted download leaves truncated files under their final
 //! names. Uploading those would overwrite good remote copies. So a marker file
@@ -147,11 +150,16 @@ pub struct PairOutcome {
     pub renamed: u32,
     /// Local files moved to the trash because they were deleted on Drive.
     pub removed: u32,
+    /// Files moved to Drive's trash because they were deleted here.
+    pub trashed_on_drive: u32,
     /// Files that wait for the person's decision: neither removed nor
     /// uploaded until then.
     pub held: u32,
     /// How many of those this run found.
     pub held_new: u32,
+    /// How many of the ones this run found were deleted here and are still
+    /// on Drive (the others are here, and no longer on Drive).
+    pub held_new_gone: u32,
 }
 
 /// Exit status of `proton-drive-sync sync` when it was asked to stop before
@@ -2952,6 +2960,7 @@ pub fn run(
             fetched: outcomes.iter().map(|o| o.fetched).sum(),
             renamed: outcomes.iter().map(|o| o.renamed).sum(),
             removed: outcomes.iter().map(|o| o.removed).sum(),
+            trashed_on_drive: outcomes.iter().map(|o| o.trashed_on_drive).sum(),
             held: outcomes.iter().map(|o| o.held).sum(),
         },
     );
@@ -2962,8 +2971,9 @@ pub fn run(
     }
     // files that wait for a decision are said once, when they are found
     let held_new: u32 = outcomes.iter().map(|o| o.held_new).sum();
+    let held_new_gone: u32 = outcomes.iter().map(|o| o.held_new_gone).sum();
     if held_new > 0 && config.notifications && integrate {
-        notify::send(&notify::held_notice(held_new));
+        notify::send(&notify::held_notice(held_new.saturating_sub(held_new_gone), held_new_gone));
     }
     // The run is over: the folders show how it went. (Not after it was asked
     // to stop: after Pause sync they show "paused", see `mark_paused`.)

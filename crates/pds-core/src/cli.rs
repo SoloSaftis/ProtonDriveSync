@@ -811,8 +811,9 @@ impl Cli {
         item_result(self.run_json(&["filesystem", "move", path, parent])?)
     }
 
+    /// Moves an item to Drive's trash (never deletes it for good).
     pub fn trash(&self, path: &str) -> CliResult<()> {
-        self.run_text(&["filesystem", "trash", path]).map(drop)
+        item_result(self.run_json(&["filesystem", "trash", path])?)
     }
 
     pub fn restore(&self, path: &str) -> CliResult<()> {
@@ -1345,7 +1346,8 @@ exit 0"#,
   "filesystem list /empty -j") echo undefined ;;
   "filesystem list /bad -j") echo 'not json' ;;
   "filesystem info /gone -j") echo "Node not found" >&2; exit 1 ;;
-  "filesystem trash /x") exit 0 ;;
+  "filesystem trash /x -j") echo '[{"uid":"u","ok":true}]' ;;
+  "filesystem trash /kept -j") echo '[{"uid":"u","ok":false,"error":{"message":"not allowed"}}]' ;;
   "filesystem move /x /full -j") echo '[{"uid":"u","ok":false,"error":{"code":2500,"existingNodeUid":"v"}}]' ;;
   "filesystem move /x /dir -j") echo '[{"uid":"u","ok":true}]' ;;
   "filesystem create-folder /dir new -j") echo '{"uid":"n","type":"folder"}' ;;
@@ -1361,6 +1363,8 @@ esac"#,
         assert!(matches!(cli.list("/bad"), Err(CliError::BadOutput(_))));
         assert_eq!(cli.info("/gone"), Err(CliError::Failed("Node not found".into())));
         assert_eq!(cli.trash("/x"), Ok(()));
+        // (Proton's program ends well even when Drive refused the item)
+        assert_eq!(cli.trash("/kept"), Err(CliError::Failed("Drive refused it: not allowed".into())));
         assert_eq!(cli.restore("/x"), Err(CliError::NotLoggedIn));
         std::fs::remove_dir_all(&dir).unwrap();
     }
