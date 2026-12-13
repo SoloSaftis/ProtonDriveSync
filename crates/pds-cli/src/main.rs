@@ -159,23 +159,27 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
     let config = Config::load();
     let state_dir = paths::state_dir();
     let running = engine::is_running(&state_dir);
+    let verdict = pds_core::verdict::check(&config, &state_dir, util::now_secs());
+    // what each folder shows as a whole: on its entry in the file manager's Places and on the folder itself
+    let shown = pds_core::shown::folder_states(&config, &state_dir, running, &verdict);
     let pairs: Vec<serde_json::Value> = config
         .pairs
         .iter()
         .map(|pair| {
             let dir = pair.state_dir();
+            let shows = shown.iter().find(|(local, _)| pair.enabled && *local == pair.local_path()).map(|(_, state)| state.as_str());
             serde_json::json!({
                 "id": pair.id,
                 "enabled": pair.enabled,
                 "local": pair.local_path(),
                 "remote": pair.remote,
                 "status": util::read_trimmed(&dir.join("status")),
+                "shows": shows,
                 "last_success": util::mtime_secs(&dir.join("last-success")),
                 "verification_pending": dir.join("download-in-progress").exists(),
             })
         })
         .collect();
-    let verdict = pds_core::verdict::check(&config, &state_dir, util::now_secs());
     if json {
         let doc = serde_json::json!({
             "synced": verdict.synced,
@@ -230,6 +234,9 @@ fn cmd_status(args: &[String]) -> Result<ExitCode, String> {
             _ => "never synced",
         };
         println!("  status: {status}");
+        if let Some(shows) = info["shows"].as_str() {
+            println!("  shown in the file manager as: {shows}");
+        }
         match info["last_success"].as_i64() {
             Some(secs) => println!("  last completed sync: {}", local_time(secs)),
             None => println!("  last completed sync: never"),

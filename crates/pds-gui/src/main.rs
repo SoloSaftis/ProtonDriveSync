@@ -90,21 +90,6 @@ const PAGES: [(&str, &str, &str); 10] = [
 /// are hidden, so when one is open no visible row is selected.
 const IN_MENU: [&str; 2] = ["account", "about"];
 
-/// Shows the synced folders' own state in the file manager at once (their
-/// sidebar and folder icons), as the sync engine last left it.
-fn show_folder_states() {
-    let config = pds_core::config::Config::load();
-    for pair in config.enabled_pairs() {
-        let status = pds_core::util::read_trimmed(&pair.state_dir().join("status"));
-        let state = match status.as_deref().and_then(pds_core::status::State::parse) {
-            Some(state) => state,
-            None if config.paused => pds_core::status::State::Paused,
-            None => continue,
-        };
-        pds_core::desktop::show_status(&pair.local_path(), state);
-    }
-}
-
 fn build_window(app: &adw::Application, options: &Options) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -341,9 +326,6 @@ fn build_window(app: &adw::Application, options: &Options) {
         sync.set_tray_storage(&meter.summary());
         meter.on_change(move || sync.set_tray_storage(&meter2.summary()));
     }
-    if options.screenshot.is_none() {
-        show_folder_states();
-    }
     let hold = has_tray.then(|| app.hold());
     {
         let ctx = ctx.clone();
@@ -420,6 +402,7 @@ fn main() -> glib::ExitCode {
     let mut flags = gio::ApplicationFlags::empty();
     if options.screenshot.is_some() {
         flags |= gio::ApplicationFlags::NON_UNIQUE; // do not disturb a running instance
+        sync_page::show_in_file_manager(false); // ... nor the file manager's icons
     }
     let app = adw::Application::builder().application_id(pds_core::APP_ID).flags(flags).build();
     app.connect_startup(|_| {

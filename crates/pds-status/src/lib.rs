@@ -18,11 +18,15 @@
 //! `pairs/<id>/` below it.
 //!
 //! A file is judged by its own timestamps. A folder shows the worst state of
-//! everything inside it (failed > syncing > synced). Only the synced folder
-//! itself also reflects the state of the run as a whole. While syncing is
+//! everything inside it (failed > syncing > synced). While syncing is
 //! stopped, what is waiting to be uploaded shows `paused` instead of `syncing`.
 //! What waits for the person's decision shows `paused` as well: nothing
 //! happens to it until then.
+//!
+//! The synced folder itself shows one state for the folder as a whole
+//! ([`whole_state`]). The same rule gives the tray icon, the window's status
+//! line and the folder's entry in the file manager's Places their state, so
+//! they all say the same.
 //!
 //! Until the first sync has finished, nothing is green unless the round's
 //! progress says that part is done: a top-level item counts once it was
@@ -293,6 +297,71 @@ impl Params {
     }
 }
 
+/// What the runs say about a synced folder (or about all of them together).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RunFacts {
+    /// The person has paused syncing.
+    pub paused: bool,
+    /// A sync is running now.
+    pub running: bool,
+    /// What the `status` file says; `None` when no sync ever ran.
+    pub status: Option<State>,
+    /// The last run was asked to stop before it finished (not a failure).
+    pub stopped: bool,
+}
+
+/// What a look at the files in a synced folder says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Content {
+    /// A sync has completed, the last one went well, and nothing here waits
+    /// to be sent or for the person's decision.
+    pub synced: bool,
+    /// Like `synced`, except that files wait for the person's decision.
+    pub only_held: bool,
+}
+
+/// What the runs alone say, before the files are looked at.
+pub fn run_shown(run: &RunFacts) -> State {
+    if run.paused {
+        State::Paused
+    } else if run.running {
+        State::Syncing
+    } else {
+        match run.status {
+            // resumed; the run has not reached this folder yet
+            Some(State::Paused) => State::Syncing,
+            Some(State::Failed) => State::Failed,
+            // left as syncing by a run that ended early: stopped on request, or killed
+            Some(State::Syncing) if run.stopped => State::Syncing,
+            Some(State::Syncing) => State::Failed,
+            Some(State::Synced) => State::Synced,
+            // waiting for the first sync
+            None => State::Syncing,
+        }
+    }
+}
+
+/// The one state a synced folder shows as a whole: on the tray icon, in the
+/// window, on the folder's entry in Places and on the folder itself.
+/// `content`: `None` while the files have not been looked at yet.
+///
+/// The green check means "every file here is on Drive", also while a run
+/// only asks Drive what is new there; the syncing mark means something here
+/// or there is still on its way.
+pub fn whole_state(run: &RunFacts, content: Option<&Content>) -> State {
+    let shown = run_shown(run);
+    let Some(content) = content else { return shown };
+    match shown {
+        State::Paused => State::Paused,
+        _ if content.synced => State::Synced,
+        // everything is synced, but files wait for the person's decision: nothing happens until then
+        State::Synced if content.only_held => State::Paused,
+        // the last run went well, but changes wait for the next one
+        State::Synced => State::Syncing,
+        other => other,
+    }
+}
+
 /// Names the sync engine never uploads: partial downloads, lock files and the
 /// KDE per-folder settings file.
 pub fn skipped_name(name: &[u8]) -> bool {
@@ -347,6 +416,8 @@ fn changed_time(md: &fs::Metadata) -> i64 {
 }
 
 /// `rel`: `path` relative to the synced folder (`None` for the synced folder).
+/// `waiting` is set when something at or below `path` is not on Drive yet
+/// and is not held for the person's decision.
 fn scan_dir(
     path: &Path,
     rel: Option<&Path>,
@@ -354,6 +425,7 @@ fn scan_dir(
     p: &Params,
     now: i64,
     out: &mut HashMap<PathBuf, State>,
+    waiting: &mut bool,
 ) -> State {
     let mut worst = State::Synced;
     let mut empty = true;
@@ -376,9 +448,11 @@ fn scan_dir(
                 None => PathBuf::from(&name),
             };
             let state = if file_type.is_dir() {
-                scan_dir(&child, Some(&child_rel), &md, p, now, out)
+                scan_dir(&child, Some(&child_rel), &md, p, now, out, waiting)
             } else if file_type.is_file() {
-                entry_state(Some(&child_rel), false, changed_time(&md), p, now)
+                let state = entry_state(Some(&child_rel), false, changed_time(&md), p, now);
+                *waiting |= state != State::Synced && !p.holds(&child_rel);
+                state
             } else {
                 continue; // symlinks and special files are not synced
             };
@@ -389,7 +463,9 @@ fn scan_dir(
     // has to be uploaded) and during the first sync (entries still arriving).
     // The synced folder's own date says nothing: its state is the run's.
     if (empty || p.synced_until.is_none()) && (rel.is_some() || p.round.is_none()) {
-        worst = worst.max(entry_state(rel, true, changed_time(own), p, now));
+        let state = entry_state(rel, true, changed_time(own), p, now);
+        *waiting |= state != State::Synced && !rel.is_some_and(|rel| p.holds(rel));
+        worst = worst.max(state);
     }
     out.insert(path.to_path_buf(), worst);
     worst
@@ -403,9 +479,15 @@ pub fn scan_tree(root: &Path, p: &Params, now: i64) -> HashMap<PathBuf, State> {
     if !md.file_type().is_dir() {
         return out;
     }
-    let content = scan_dir(root, None, &md, p, now, &mut out);
-    // the synced folder itself also shows that a run is going on or has failed
-    out.insert(root.to_path_buf(), content.max(p.run_state()));
+    let mut waiting = false;
+    let worst = scan_dir(root, None, &md, p, now, &mut out, &mut waiting);
+    // The synced folder itself shows the folder as a whole, by the rule the
+    // tray icon and the Places entry follow. All that is known here is the
+    // state files: a run counts as going on while `status` says so.
+    let run = RunFacts { paused: p.paused, running: p.syncing, status: Some(p.run_state()), stopped: true };
+    let complete = p.synced_until.is_some() && !p.failed && !waiting;
+    let content = Content { synced: complete && worst == State::Synced, only_held: complete && worst != State::Synced };
+    out.insert(root.to_path_buf(), whole_state(&run, Some(&content)));
     out
 }
 
@@ -426,7 +508,7 @@ pub fn path_state(root: &Path, path: &Path, p: &Params, now: i64) -> Option<Stat
     let rel = path.strip_prefix(root).ok().filter(|r| !r.as_os_str().is_empty());
     if md.file_type().is_dir() {
         let mut below = HashMap::new();
-        Some(scan_dir(path, rel, &md, p, now, &mut below))
+        Some(scan_dir(path, rel, &md, p, now, &mut below, &mut false))
     } else if md.file_type().is_file() {
         Some(entry_state(rel, false, changed_time(&md), p, now))
     } else {
@@ -937,17 +1019,79 @@ mod tests {
     }
 
     #[test]
-    fn only_the_root_reflects_the_run() {
+    fn the_whole_folder_rule() {
+        let facts = |paused, running, status, stopped| RunFacts { paused, running, status, stopped };
+        let synced = Content { synced: true, only_held: false };
+        let held = Content { synced: false, only_held: true };
+        let waiting = Content::default();
+        let idle = |status| facts(false, false, Some(status), false);
+
+        // paused wins over everything, also while the run is still stopping
+        for running in [false, true] {
+            for content in [None, Some(&synced), Some(&held), Some(&waiting)] {
+                assert_eq!(whole_state(&facts(true, running, Some(State::Syncing), false), content), State::Paused);
+            }
+        }
+        // a run that only asks Drive what is new leaves the green check
+        let running = facts(false, true, Some(State::Syncing), false);
+        assert_eq!(whole_state(&running, Some(&synced)), State::Synced);
+        assert_eq!(whole_state(&running, Some(&waiting)), State::Syncing);
+        assert_eq!(whole_state(&running, Some(&held)), State::Syncing);
+        assert_eq!(whole_state(&running, None), State::Syncing, "not looked at yet");
+        // after a good run
+        assert_eq!(whole_state(&idle(State::Synced), Some(&synced)), State::Synced);
+        assert_eq!(whole_state(&idle(State::Synced), Some(&waiting)), State::Syncing, "a change waits for the next run");
+        assert_eq!(whole_state(&idle(State::Synced), Some(&held)), State::Paused, "the person's decision is needed");
+        assert_eq!(whole_state(&idle(State::Synced), None), State::Synced);
+        // after a failed one (the files then never count as synced)
+        assert_eq!(whole_state(&idle(State::Failed), Some(&waiting)), State::Failed);
+        assert_eq!(whole_state(&idle(State::Failed), Some(&held)), State::Failed);
+        // a run that ended early: stopped on request, or killed
+        assert_eq!(whole_state(&facts(false, false, Some(State::Syncing), true), Some(&waiting)), State::Syncing);
+        assert_eq!(whole_state(&facts(false, false, Some(State::Syncing), false), Some(&waiting)), State::Failed);
+        assert_eq!(whole_state(&facts(false, false, Some(State::Syncing), false), Some(&synced)), State::Synced);
+        // resumed, and before the first sync
+        assert_eq!(whole_state(&idle(State::Paused), Some(&waiting)), State::Syncing);
+        assert_eq!(whole_state(&facts(false, false, None, false), Some(&waiting)), State::Syncing);
+    }
+
+    #[test]
+    fn the_synced_folder_shows_the_folder_as_a_whole() {
         let root = temp_dir("root");
         fs::create_dir_all(root.join("a")).unwrap();
         fs::write(root.join("a/file.txt"), b"x").unwrap();
+        fs::write(root.join("top.txt"), b"x").unwrap();
         let t = now();
+        let whole = |p: &Params| scan_tree(&root, p, t)[&root];
+
+        // everything here is on Drive: green, also while a run asks Drive what is new
+        assert_eq!(whole(&params(State::Synced, Some(t + 10))), State::Synced);
         let scan = scan_tree(&root, &params(State::Syncing, Some(t + 10)), t);
-        assert_eq!(scan[&root.join("a")], State::Synced);
-        assert_eq!(scan[&root], State::Syncing);
+        assert_eq!((scan[&root.join("a")], scan[&root]), (State::Synced, State::Synced));
+        // ... but not after a failed run, and not while syncing is paused
         let scan = scan_tree(&root, &params(State::Failed, Some(t + 10)), t);
-        assert_eq!(scan[&root.join("a")], State::Synced);
-        assert_eq!(scan[&root], State::Failed);
+        assert_eq!((scan[&root.join("a")], scan[&root]), (State::Synced, State::Failed));
+        assert_eq!(whole(&params(State::Paused, Some(t + 10))), State::Paused);
+        // ... and not before the first sync has finished, whatever is done already
+        let mut covers = BTreeMap::new();
+        covers.insert(OsString::from("a"), checked(t + 10));
+        covers.insert(OsString::from("top.txt"), checked(t + 10));
+        let first = params(State::Syncing, None).with_round(Some(covers));
+        let scan = scan_tree(&root, &first, t);
+        assert_eq!((scan[&root.join("a")], scan[&root]), (State::Synced, State::Syncing));
+
+        // something changed since the last sync
+        assert_eq!(whole(&params(State::Synced, Some(t - 10))), State::Syncing);
+        assert_eq!(whole(&params(State::Syncing, Some(t - 10))), State::Syncing);
+        assert_eq!(whole(&params(State::Failed, Some(t - 10))), State::Failed);
+
+        // a file waits for the person's decision and everything else is on Drive
+        let held = vec![PathBuf::from("a/file.txt")];
+        assert_eq!(whole(&params(State::Synced, Some(t + 10)).with_held(held.clone())), State::Paused);
+        assert_eq!(whole(&params(State::Syncing, Some(t + 10)).with_held(held.clone())), State::Syncing, "a run is going on");
+        // ... and something else waits to be sent: that is what the folder shows
+        let scan = scan_tree(&root, &params(State::Synced, Some(t - 10)).with_held(held), t);
+        assert_eq!((scan[&root.join("a")], scan[&root]), (State::Paused, State::Syncing));
         fs::remove_dir_all(&root).unwrap();
     }
 

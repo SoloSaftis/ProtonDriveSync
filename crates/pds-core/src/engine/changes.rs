@@ -61,9 +61,8 @@ use super::{
 };
 use crate::cli::{self, Cancel, Cli, CliError, CliResult, Totals};
 use crate::links::{self, Decision, HeldItem, Links, Local, Node, Remote, Scan};
-use crate::status::State;
 use crate::util::{self, now_secs};
-use crate::{desktop, recent, trash};
+use crate::{recent, trash};
 
 /// Drive's trash, as the CLI addresses it.
 const TRASH: &str = "/trash";
@@ -2478,11 +2477,11 @@ impl PairRun<'_> {
         // heartbeat: keeps the marker's date close to "now" while downloading
         let (stop, stopped) = mpsc::channel::<()>();
         let heartbeat = {
-            let (marker, state, local, integrate) = (marker.clone(), self.state.clone(), self.local.clone(), self.engine.integrate);
+            let (marker, state, local, shower) = (marker.clone(), self.state.clone(), self.local.clone(), self.engine.shower());
             thread::spawn(move || {
                 while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(HEARTBEAT) {
                     let _ = util::touch(&marker);
-                    desktop::set_status(&state, &local, State::Syncing, integrate);
+                    shower.syncing(&state, &local);
                 }
             })
         };

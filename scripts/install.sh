@@ -47,9 +47,24 @@ if [ -e "$state/lock" ] && ! flock -n "$state/lock" true; then
     [ "$mode" = dry ] || exit 1
 fi
 
+# Closes the window and tray icon of this user, and waits until they are gone
+# (a new one started too early would only wake the old one and exit).
+# By command line: a process name holds 15 characters, so "pkill -x" with the
+# program's full name matches nothing, and the 15 it holds are the same for
+# the window and for a running sync.
+window='(^|/)proton-drive-sync-gui( |$)'
+stop_window() {
+    pkill -u "$(id -u)" -f "$window" 2>/dev/null || return 0
+    n=0
+    while pgrep -u "$(id -u)" -f "$window" >/dev/null 2>&1 && [ "$n" -lt 50 ]; do
+        sleep 0.1
+        n=$((n + 1))
+    done
+}
+
 remove_program() {
     systemctl --user disable --now proton-drive-sync.timer 2>/dev/null || true
-    pkill -x proton-drive-sync-gui 2>/dev/null || true
+    stop_window
     rm -f "$config/autostart/$app_id.desktop" "$bin/proton-drive-sync-gui" \
         "$share/applications/$app_id.desktop" \
         "$share/icons/hicolor/scalable/apps/$app_id.svg" \
@@ -148,7 +163,7 @@ echo "Turning on the background sync and the tray icon at login"
 run "$bin/proton-drive-sync" timer on
 run "$bin/proton-drive-sync" autostart on
 if [ "$mode" != dry ]; then
-    pkill -x proton-drive-sync-gui 2>/dev/null || true
+    stop_window
     (setsid "$bin/proton-drive-sync-gui" >/dev/null 2>&1 &)
 fi
 
@@ -168,6 +183,7 @@ command -v proton-drive >/dev/null 2>&1 || [ -x "$bin/proton-drive" ] ||
 if [ "$with_plugin" = yes ] && ! cmp -s "$top/target/plugin/protondrivesync.so" "$plugin_dir/protondrivesync.so" 2>/dev/null; then
     echo
     echo "One step needs your password: the Dolphin plugin that draws the sync emblems."
-    echo "  sudo install -D -m 755 $top/target/plugin/protondrivesync.so $plugin_dir/protondrivesync.so"
-    echo "  kquitapp6 dolphin    # then open Dolphin again"
+    # (in quotes: the folder's path may have spaces)
+    echo "  sudo install -D -m 755 \"$top/target/plugin/protondrivesync.so\" \"$plugin_dir/protondrivesync.so\""
+    echo "Then close all Dolphin windows and open Dolphin again (windows that are open keep the plugin they started with)."
 fi

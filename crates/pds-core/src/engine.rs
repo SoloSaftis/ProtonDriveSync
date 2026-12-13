@@ -82,7 +82,7 @@ use crate::cli::{self, Cancel, Cli, CliError, CliResult, Totals, TransferProgres
 use crate::config::{Config, Pair};
 use crate::status::{format_round, skipped_name, Cover, State, ROOT_KEY, ROUND_PROGRESS};
 use crate::util::{self, now_secs};
-use crate::{desktop, history, links, notify, paths, recent};
+use crate::{desktop, history, links, notify, paths, recent, shown};
 
 mod changes;
 
@@ -192,6 +192,8 @@ struct Pending {
 pub struct Engine<'a> {
     pub cli: &'a Cli,
     pub cancel: &'a Cancel,
+    /// The settings the run started with.
+    pub config: &'a Config,
     /// Base state directory (see [`paths::state_dir`]).
     pub state_dir: PathBuf,
     /// Update the file manager's icons (off in tests).
@@ -208,6 +210,40 @@ pub struct Engine<'a> {
     /// Tell what a sync would change, and change nothing (see [`preview`]).
     pub dry_run: bool,
     pub log: &'a (dyn Fn(&str) + Sync),
+}
+
+/// Shows the synced folders' states in the file manager while a run goes
+/// on (see [`shown`]). Owns what it needs, so a heartbeat thread can have one.
+#[derive(Clone)]
+pub(crate) struct Shower {
+    config: Config,
+    state_dir: PathBuf,
+    cancel: Cancel,
+    integrate: bool,
+}
+
+impl Shower {
+    /// Records that the run is working on the folder `local` and shows what
+    /// that means for the folders.
+    pub(crate) fn syncing(&self, state: &Path, local: &Path) {
+        desktop::write_state(state, local, State::Syncing);
+        self.show();
+    }
+
+    /// Not once the run was asked to stop: whoever stopped it knows what to
+    /// show (after Pause sync that is "paused", which these settings, read
+    /// when the run started, do not say).
+    pub(crate) fn show(&self) {
+        if self.integrate && !self.cancel.is_cancelled() {
+            shown::show(&self.config, &self.state_dir, true);
+        }
+    }
+}
+
+impl Engine<'_> {
+    pub(crate) fn shower(&self) -> Shower {
+        Shower { config: self.config.clone(), state_dir: self.state_dir.clone(), cancel: self.cancel.clone(), integrate: self.integrate }
+    }
 }
 
 /// An exclusive lock on the state directory; released when dropped.
@@ -1186,8 +1222,11 @@ impl PairRun<'_> {
         self.state.join("quarantine")
     }
 
+    /// Records the run's state for this folder and shows what that means
+    /// for the folders in the file manager.
     fn set_status(&self, state: State) {
-        desktop::set_status(&self.state, &self.local, state, self.engine.integrate);
+        desktop::write_state(&self.state, &self.local, state);
+        self.engine.shower().show();
     }
 
     fn excluded(&self, name: &str) -> bool {
@@ -1580,12 +1619,11 @@ impl PairRun<'_> {
         // heartbeat: keeps the marker's date close to "now" while downloading
         let (stop, stopped) = mpsc::channel::<()>();
         let heartbeat = {
-            let (marker, state, local, integrate) =
-                (marker.clone(), self.state.clone(), self.local.clone(), self.engine.integrate);
+            let (marker, state, local, shower) = (marker.clone(), self.state.clone(), self.local.clone(), self.engine.shower());
             thread::spawn(move || {
                 while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(HEARTBEAT) {
                     let _ = util::touch(&marker);
-                    desktop::set_status(&state, &local, State::Syncing, integrate);
+                    shower.syncing(&state, &local);
                 }
             })
         };
@@ -2828,19 +2866,25 @@ pub fn run(
     let started = Instant::now();
     let pairs: Vec<&Pair> = config.enabled_pairs().filter(|p| only.is_none_or(|id| p.id == id)).collect();
     // folders that were stopped are waiting for this run now
+    let mut resumed = false;
     for pair in &pairs {
         let state = pair_state_dir(state_dir, &pair.id);
         if util::read_trimmed(&state.join("status")).as_deref() == Some(State::Paused.as_str()) {
-            desktop::set_status(&state, &pair.local_path(), State::Syncing, integrate);
+            desktop::write_state(&state, &pair.local_path(), State::Syncing);
+            resumed = true;
         }
     }
+    if resumed && integrate {
+        shown::show(config, state_dir, true);
+    }
+    // (what the folders show then is worked out when the run is over, below)
     let fail_all = |msg: String| -> Vec<PairOutcome> {
         log(&msg);
         pairs
             .iter()
             .map(|pair| {
                 let state = pair_state_dir(state_dir, &pair.id);
-                desktop::set_status(&state, &pair.local_path(), State::Failed, integrate);
+                desktop::write_state(&state, &pair.local_path(), State::Failed);
                 PairOutcome { id: pair.id.clone(), errors: vec![msg.clone()], ..Default::default() }
             })
             .collect()
@@ -2854,6 +2898,7 @@ pub fn run(
             let engine = Engine {
                 cli: &cli,
                 cancel,
+                config,
                 state_dir: state_dir.to_path_buf(),
                 integrate,
                 parallel,
@@ -2906,6 +2951,11 @@ pub fn run(
     if held_new > 0 && config.notifications && integrate {
         notify::send(&notify::held_notice(held_new));
     }
+    // The run is over: the folders show how it went. (Not after it was asked
+    // to stop: after Pause sync they show "paused", see `mark_paused`.)
+    if integrate && !cancel.is_cancelled() {
+        shown::show(config, state_dir, false);
+    }
     RunResult::Done(outcomes)
 }
 
@@ -2941,6 +2991,7 @@ pub fn preview(config: &Config, state_dir: &Path, only: Option<&str>, cancel: &C
     let engine = Engine {
         cli: &cli,
         cancel,
+        config,
         state_dir: state_dir.to_path_buf(),
         integrate: false,
         parallel: config.parallel_checks.clamp(1, crate::config::PARALLEL_CHECKS_MAX) as usize,
@@ -2973,10 +3024,13 @@ pub fn mark_result(config: &Config, state_dir: &Path, good: bool, integrate: boo
         let state = pair_state_dir(state_dir, &pair.id);
         if util::read_trimmed(&state.join("status")).as_deref() == Some("syncing") {
             let result = if good { State::Synced } else { State::Failed };
-            desktop::set_status(&state, &pair.local_path(), result, integrate);
+            desktop::write_state(&state, &pair.local_path(), result);
         }
     }
     let _ = fs::remove_file(state_dir.join("progress.json"));
+    if integrate {
+        shown::show(config, state_dir, false);
+    }
 }
 
 /// The state directory of a pair below the default base directory.

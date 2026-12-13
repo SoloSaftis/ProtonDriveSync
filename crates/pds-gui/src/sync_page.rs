@@ -10,6 +10,7 @@ use gtk::glib;
 
 use pds_core::engine::{self, Progress};
 use pds_core::history::{self, Entry};
+use pds_core::status::{self, RunFacts, State};
 use pds_core::verdict::Verdict;
 use pds_core::{paths, recent, util};
 
@@ -31,6 +32,15 @@ pub const DOLPHIN_NOTICE: &str = "Dolphin windows that were open while Proton Dr
 
 /// Files listed on the Activity page (the newest of `recent.json`).
 const RECENT_SHOWN: usize = 200;
+
+/// Whether the synced folders' state is also shown in the file manager.
+static IN_FILE_MANAGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turns showing the folders' state in the file manager on or off (off for
+/// the screenshots of made-up data). Call it before the pages are made.
+pub fn show_in_file_manager(on: bool) {
+    IN_FILE_MANAGER.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Makes the pages update at once instead of at their next tick.
 pub fn request_refresh() {
@@ -117,52 +127,55 @@ impl Snapshot {
         self.history.first().is_some_and(|last| last.stopped)
     }
 
-    /// (`synced` | `syncing` | `failed` | `paused`, headline): the run's state
-    /// for the icon and the answer to "is everything synced?" as the headline.
+    /// (`synced` | `syncing` | `failed` | `paused`, headline): the state for
+    /// the icons and the answer to "is everything synced?" as the headline.
+    /// The state follows the rule every synced folder's entry in the file
+    /// manager follows too (`status::whole_state`), so they show the same.
     fn overall(&self) -> (&'static str, String) {
         let (state, headline) = self.run_state();
-        let Some(verdict) = &self.verdict else { return (state, headline.to_string()) };
+        let Some(verdict) = &self.verdict else { return (state.as_str(), headline.to_string()) };
         if self.paused && self.running {
-            return (state, headline.to_string()); // Pausing…
+            return (state.as_str(), headline.to_string()); // Pausing…
         }
         let state = match state {
-            "paused" => "paused",
-            _ if verdict.synced => "synced",
-            // everything is synced, but files wait for the person's decision: nothing happens until then
-            "synced" if verdict.held > 0 && verdict.headline == pds_core::verdict::HELD_HEADLINE => "paused",
-            // the last run went well, but changes wait for the next one
-            "synced" => "syncing",
-            other => other,
+            State::Paused => State::Paused, // (also when no folder is synced)
+            _ => status::whole_state(&self.run_facts(), Some(&verdict.content())),
         };
-        (state, verdict.headline.clone())
+        (state.as_str(), verdict.headline.clone())
+    }
+
+    /// What the runs say about the synced folders together: the folder
+    /// furthest from done speaks for all.
+    fn run_facts(&self) -> RunFacts {
+        let enabled = || self.pairs.iter().filter(|p| p.enabled);
+        let any = |status: State| enabled().any(|p| p.status.as_deref() == Some(status.as_str()));
+        let status = [State::Paused, State::Failed, State::Syncing]
+            .into_iter()
+            .find(|&status| any(status))
+            .or_else(|| enabled().all(|p| p.status.as_deref() == Some("synced")).then_some(State::Synced));
+        RunFacts { paused: self.paused, running: self.running, status, stopped: self.last_stopped() }
     }
 
     /// What the runs say, before the verdict is known.
-    fn run_state(&self) -> (&'static str, &'static str) {
-        let enabled = || self.pairs.iter().filter(|p| p.enabled);
-        if self.paused {
-            ("paused", if self.running { "Pausing…" } else { "Paused" })
-        } else if self.running {
-            ("syncing", "Syncing")
-        } else if enabled().count() == 0 {
-            ("paused", "No folder is synced")
-        } else if enabled().any(|p| p.status.as_deref() == Some("paused")) {
-            // resumed; the run has not reached these folders yet
-            ("syncing", "Starting…")
-        } else if enabled().any(|p| p.status.as_deref() == Some("failed")) {
-            ("failed", "Sync failed")
-        } else if enabled().any(|p| p.status.as_deref() == Some("syncing")) {
-            // left as syncing by a run that ended early: stopped on request, or killed
-            if self.last_stopped() {
-                ("syncing", "Stopped; the next sync goes on from there")
-            } else {
-                ("failed", "Sync failed")
-            }
-        } else if enabled().all(|p| p.status.as_deref() == Some("synced")) {
-            ("synced", "Synced")
-        } else {
-            ("syncing", "Waiting for the first sync")
+    fn run_state(&self) -> (State, &'static str) {
+        let run = self.run_facts();
+        if !run.paused && !run.running && !self.pairs.iter().any(|p| p.enabled) {
+            return (State::Paused, "No folder is synced");
         }
+        let headline = match (run.paused, run.running, run.status) {
+            (true, true, _) => "Pausing…",
+            (true, false, _) => "Paused",
+            (false, true, _) => "Syncing",
+            // resumed; the run has not reached these folders yet
+            (_, _, Some(State::Paused)) => "Starting…",
+            (_, _, Some(State::Failed)) => "Sync failed",
+            // left as syncing by a run that ended early: stopped on request, or killed
+            (_, _, Some(State::Syncing)) if run.stopped => "Stopped; the next sync goes on from there",
+            (_, _, Some(State::Syncing)) => "Sync failed",
+            (_, _, Some(State::Synced)) => "Synced",
+            (_, _, None) => "Waiting for the first sync",
+        };
+        (status::run_shown(&run), headline)
     }
 
     fn detail(&self) -> String {
@@ -689,7 +702,15 @@ impl SyncPage {
         let page = self.clone();
         common::run_bg(
             move || {
-                let verdict = pds_core::verdict::check(&config, &paths::state_dir(), util::now_secs());
+                let state_dir = paths::state_dir();
+                let verdict = pds_core::verdict::check(&config, &state_dir, util::now_secs());
+                // The folders' entries in the file manager's Places follow the
+                // same answer, so they change when the tray icon does. (Also
+                // right after the start: an older version may have left
+                // another state there, or the folder without its icon.)
+                if IN_FILE_MANAGER.load(std::sync::atomic::Ordering::Relaxed) {
+                    pds_core::shown::show_with(&config, &state_dir, engine::is_running(&state_dir), &verdict);
+                }
                 (verdict, pds_core::desktop::dolphins_with_old_plugin())
             },
             move |(verdict, old_dolphins)| {
@@ -779,5 +800,76 @@ impl SyncPage {
             rows.push((inner.history_group.clone(), row));
         }
         *inner.rows.borrow_mut() = rows;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pds_core::status::Content;
+
+    fn snapshot(statuses: &[Option<&str>], running: bool, paused: bool, content: Option<Content>) -> Snapshot {
+        let headline = match content {
+            Some(content) if content.only_held => pds_core::verdict::HELD_HEADLINE,
+            Some(content) if content.synced => "Everything is synced",
+            _ => "Not synced",
+        };
+        Snapshot {
+            running,
+            paused,
+            pairs: statuses.iter().map(|status| PairView { enabled: true, status: status.map(str::to_string), ..PairView::default() }).collect(),
+            verdict: content.map(|content| Verdict { synced: content.synced, held: u64::from(content.only_held), headline: headline.into(), ..Verdict::default() }),
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn the_icons_follow_the_answer_and_not_only_the_run() {
+        let synced = Some(Content { synced: true, only_held: false });
+        let held = Some(Content { synced: false, only_held: true });
+        let waiting = Some(Content::default());
+        let shown = |statuses: &[Option<&str>], running, paused, content| snapshot(statuses, running, paused, content).overall().0;
+
+        // a run that only asks Drive what is new leaves the green check
+        assert_eq!(shown(&[Some("syncing")], true, false, synced), "synced");
+        assert_eq!(shown(&[Some("syncing")], true, false, waiting), "syncing");
+        assert_eq!(shown(&[Some("syncing")], true, false, None), "syncing");
+        // idle
+        assert_eq!(shown(&[Some("synced")], false, false, synced), "synced");
+        assert_eq!(shown(&[Some("synced")], false, false, waiting), "syncing");
+        assert_eq!(shown(&[Some("synced")], false, false, held), "paused");
+        assert_eq!(shown(&[Some("failed")], false, false, waiting), "failed");
+        assert_eq!(shown(&[None], false, false, waiting), "syncing");
+        // paused, and still pausing
+        assert_eq!(shown(&[Some("paused")], false, true, synced), "paused");
+        assert_eq!(snapshot(&[Some("syncing")], true, true, synced).overall(), ("paused", "Pausing…".to_string()));
+        // several folders: the one furthest from done speaks for all
+        assert_eq!(shown(&[Some("synced"), Some("failed")], false, false, waiting), "failed");
+        assert_eq!(shown(&[Some("synced"), Some("paused")], false, false, waiting), "syncing");
+        assert_eq!(shown(&[Some("synced"), None], false, false, waiting), "syncing");
+        assert_eq!(snapshot(&[Some("synced"), Some("synced")], false, false, None).overall(), ("synced", "Synced".to_string()));
+        // a run that ended early: killed, or stopped on request
+        let mut early = snapshot(&[Some("syncing")], false, false, waiting);
+        assert_eq!(early.overall().0, "failed");
+        early.history = vec![Entry { stopped: true, ..Entry::default() }];
+        assert_eq!(early.overall().0, "syncing");
+        assert_eq!(early.run_state().1, "Stopped; the next sync goes on from there");
+        // no folder is synced
+        let mut none = snapshot(&[Some("synced")], false, false, waiting);
+        none.pairs[0].enabled = false;
+        assert_eq!(none.overall().0, "paused");
+        assert_eq!(none.run_state().1, "No folder is synced");
+
+        // one folder: the icons show what the folder's entry in the file manager shows
+        for status in [None, Some("synced"), Some("syncing"), Some("failed"), Some("paused")] {
+            for (running, paused) in [(false, false), (true, false), (false, true), (true, true)] {
+                for content in [synced, held, waiting] {
+                    let snapshot = snapshot(&[status], running, paused, content);
+                    let run = RunFacts { paused, running, status: status.and_then(State::parse), stopped: false };
+                    let folder = status::whole_state(&run, content.as_ref());
+                    assert_eq!(snapshot.overall().0, folder.as_str(), "{status:?}, running: {running}, paused: {paused}, {content:?}");
+                }
+            }
+        }
     }
 }

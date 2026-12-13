@@ -14,6 +14,7 @@ pub mod links;
 pub mod notify;
 pub mod paths;
 pub mod recent;
+pub mod shown;
 pub mod storage;
 pub mod systemd;
 pub mod trash;

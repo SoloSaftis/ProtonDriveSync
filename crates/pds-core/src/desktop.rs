@@ -1,11 +1,14 @@
 //! Shows the sync state on the desktop: the state files read by the GUI and
 //! the Dolphin plugin, the icon of the folder's entry in Dolphin's sidebar,
 //! and, when the plugin is not installed, badge icons on the folders.
+//!
+//! Which state a folder shows as a whole is decided in [`crate::shown`]:
+//! the run's own state (the `status` file) is only one part of it.
 
 use std::fs::{self, File, FileTimes};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 
@@ -94,10 +97,28 @@ fn with_sidebar_icon(xml: &str, local: &Path, icon: &Path) -> Option<String> {
 
 /// Points the Places (sidebar) entry for `local` at the icon for the state.
 fn set_sidebar_icon(local: &Path, icon: &Path) {
-    let places = paths::home().join(".local/share/user-places.xbel");
-    let Ok(xml) = fs::read_to_string(&places) else { return };
-    if let Some(updated) = with_sidebar_icon(&xml, local, icon) {
-        let _ = write_atomic(&places, updated.as_bytes());
+    set_sidebar_icon_in(&paths::home().join(".local/share/user-places.xbel"), local, icon);
+}
+
+/// The same, in the Places file `places`. The file is the person's own and
+/// is written by the window and by a running sync, which are two programs:
+/// each writes a complete copy under a name of its own and renames it into
+/// place, so the file is never half-written and never a mix of two.
+fn set_sidebar_icon_in(places: &Path, local: &Path, icon: &Path) {
+    let Ok(xml) = fs::read_to_string(places) else { return };
+    let Some(updated) = with_sidebar_icon(&xml, local, icon) else { return };
+    let mut name = places.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".pds-{}.tmp", std::process::id()));
+    let tmp = places.with_file_name(name);
+    let written = fs::write(&tmp, updated.as_bytes()).and_then(|()| {
+        // (the file keeps who may read it)
+        if let Ok(md) = fs::metadata(places) {
+            fs::set_permissions(&tmp, md.permissions())?;
+        }
+        fs::rename(&tmp, places)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -160,8 +181,10 @@ fn notify_changed(changed: &[PathBuf]) {
         .status();
 }
 
-/// Records the state of one synced folder and, with `integrate`, shows it in
-/// the file manager.
+/// Records the state of one synced folder and, with `integrate`, shows that
+/// very state in the file manager. Only right for a state that is the whole
+/// answer whatever the files say (`paused`); a run records its state with
+/// [`write_state`] and has [`crate::shown`] work out what to show.
 pub fn set_status(state_dir: &Path, local: &Path, state: State, integrate: bool) {
     write_state(state_dir, local, state);
     if integrate {
@@ -170,9 +193,12 @@ pub fn set_status(state_dir: &Path, local: &Path, state: State, integrate: bool)
 }
 
 /// Shows `state` in the file manager (the Places entry, the synced folder's
-/// icon) without recording it; the window does this when it starts, in case
-/// an older version left the folder without its icon.
+/// icon) without recording it. Changes nothing, and costs next to nothing,
+/// when that is what is shown already.
 pub fn show_status(local: &Path, state: State) {
+    // one at a time: a run shows it from its heartbeat thread too
+    static SHOWING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = SHOWING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let icon = status_icon(state);
     if !icon.exists() || !local.is_dir() {
         return;
@@ -217,6 +243,47 @@ mod tests {
         assert_eq!(updated, xml.replace("/old/syncing.png", "/new/$1synced.png"));
         assert_eq!(with_sidebar_icon(&updated, local, Path::new("/new/$1synced.png")), None, "already set");
         assert_eq!(with_sidebar_icon(xml, Path::new("/home/me/Missing"), Path::new("/x.png")), None);
+    }
+
+    #[test]
+    fn the_places_file_is_rewritten_whole_and_only_when_needed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::util::test_dir("desktop-places");
+        fs::create_dir_all(&dir).unwrap();
+        let places = dir.join("user-places.xbel");
+        let entry = |icon: &str| {
+            format!(
+                "<xbel>\n<bookmark href=\"file:///home/me/Other\">\n <bookmark:icon name=\"folder\"/>\n</bookmark>\n\
+                 <bookmark href=\"file:///home/me/ProtonDrive\">\n <bookmark:icon name=\"{icon}\"/>\n</bookmark>\n</xbel>\n"
+            )
+        };
+        let local = Path::new("/home/me/ProtonDrive");
+        fs::write(&places, entry("/icons/syncing.png")).unwrap();
+        fs::set_permissions(&places, fs::Permissions::from_mode(0o600)).unwrap();
+
+        set_sidebar_icon_in(&places, local, Path::new("/icons/synced.png"));
+        assert_eq!(fs::read_to_string(&places).unwrap(), entry("/icons/synced.png"));
+        assert_eq!(fs::metadata(&places).unwrap().permissions().mode() & 0o777, 0o600, "who may read it is kept");
+        let names = || fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>();
+        assert_eq!(names(), ["user-places.xbel"], "nothing is left beside it");
+
+        // nothing to change: the file is not touched (the file manager reads it again whenever it is)
+        let before = fs::metadata(&places).unwrap();
+        set_sidebar_icon_in(&places, local, Path::new("/icons/synced.png"));
+        set_sidebar_icon_in(&places, Path::new("/home/me/Missing"), Path::new("/icons/failed.png"));
+        let after = fs::metadata(&places).unwrap();
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!((before.ino(), before.mtime_nsec()), (after.ino(), after.mtime_nsec()));
+        }
+
+        // a file that is not there, or not text, is left alone
+        set_sidebar_icon_in(&dir.join("missing.xbel"), local, Path::new("/icons/synced.png"));
+        fs::write(&places, [0xff, 0xfe, 0x00]).unwrap();
+        set_sidebar_icon_in(&places, local, Path::new("/icons/synced.png"));
+        assert_eq!(fs::read(&places).unwrap(), [0xff, 0xfe, 0x00]);
+        assert_eq!(names(), ["user-places.xbel"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

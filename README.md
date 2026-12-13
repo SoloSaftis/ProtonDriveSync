@@ -39,8 +39,9 @@ out like Proton Drive's Windows and macOS apps.
   (for example "12 files here are not on Proton Drive yet").
 - **Shows the state everywhere.** Green when synced, blue while syncing,
   grey when paused, red when something failed: in the window, in the tray,
-  and on KDE Plasma on your files and folders in Dolphin. A folder only turns
-  green once everything in it is really on Drive.
+  and on KDE Plasma on your files and folders in Dolphin and on the folder's
+  entry in Places. They all follow one rule, so they never say different
+  things. A folder only turns green once everything in it is really on Drive.
 - **Activity:** the files synced most recently, with a download or upload
   arrow, folder, size and when; click a file to open it.
 - **My files:** browse your Drive, with each item's sync state. Download,
@@ -188,10 +189,16 @@ app again and click **Resume sync**.
 
 | | |
 |---|---|
-| 🟢 Synced | Everything is on Drive and on this computer. |
-| 🔵 Syncing | A sync is running, or changes are waiting for the next one. |
+| 🟢 Synced | Everything here is on Drive. It stays green while a sync only asks Drive what is new there. |
+| 🔵 Syncing | Something is on its way: the first sync has not finished, or changes here wait for a sync or are being sent. |
 | ⚪ Paused | Syncing is paused. |
 | 🔴 Sync failed | The last sync had a problem; the Activity page says what. |
+
+The tray icon, the top of the Activity page, the synced folder in Dolphin and
+its entry in Places always show the same one of these. (With several synced
+folders, each folder and its Places entry show that folder's own state, and
+the tray and the window the one furthest from done.) A file or folder inside
+shows its own state.
 
 **Your decision is needed** (with the paused mark) means: files here are no
 longer on Drive, and the app asks whether to move them to the trash or keep
@@ -219,7 +226,7 @@ gives the same answer (✔ or ✘).
 **From a terminal**, `proton-drive-sync` does the same as the window:
 
 ```sh
-proton-drive-sync status      # ✔ Everything is synced, or ✘ and why; then each folder
+proton-drive-sync status      # ✔ Everything is synced, or ✘ and why; then each folder, and what it shows in the file manager
 proton-drive-sync             # sync now
 proton-drive-sync --full      # sync now, and look through every Drive folder again
 proton-drive-sync --dry-run   # say what a sync would rename, move, remove, fetch and send; change nothing
@@ -414,7 +421,7 @@ update of this app if the two do not work together.
 (see above).
 
 **There are no emblems in Dolphin.** Run the `sudo install …` line the
-installer printed, then close and reopen Dolphin (`kquitapp6 dolphin`).
+installer printed, then close all Dolphin windows and open Dolphin again.
 
 **Dolphin shows green, but the window says it is not synced yet.** During the
 first sync that is as it should be. Green means that what is in a folder on

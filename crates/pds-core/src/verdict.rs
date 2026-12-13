@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{Config, Pair};
 use crate::engine::{self, Round};
 use crate::links;
-use crate::status::{self, State};
+use crate::status::{self, Content, State};
 use crate::util;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -30,6 +30,16 @@ pub struct Verdict {
     /// When the synced folders were last all checked with Drive (the oldest
     /// of their last completed syncs).
     pub last_complete: Option<i64>,
+    /// The same answer for each synced folder alone, by its id: what its
+    /// entry in the file manager's Places shows (see [`crate::shown`]).
+    pub folders: BTreeMap<String, Content>,
+}
+
+impl Verdict {
+    /// The answer for all synced folders together, as [`status::whole_state`] takes it.
+    pub fn content(&self) -> Content {
+        Content { synced: self.synced, only_held: self.held > 0 && self.headline == HELD_HEADLINE }
+    }
 }
 
 /// The headline while everything is synced but files wait for the person's
@@ -129,25 +139,34 @@ pub fn check(config: &Config, state_dir: &Path, now: i64) -> Verdict {
     let mut held = 0u64;
     let mut first = FirstSync::default();
     let mut last_complete = Some(i64::MAX);
+    let mut folders = BTreeMap::new();
     for pair in &pairs {
         let state = engine::pair_state_dir(state_dir, &pair.id);
         let root = status::read_root(&state).filter(|r| r.path == clean(&pair.local_path()));
         let completed = util::mtime_secs(&state.join("last-success"));
         last_complete = last_complete.zip(completed).map(|(a, b)| a.min(b));
-        if config.follows_changes(pair) {
-            held += links::undecided(&state).iter().map(|item| item.files.max(1)).sum::<u64>();
-        }
+        let pair_held = match config.follows_changes(pair) {
+            true => links::undecided(&state).iter().map(|item| item.files.max(1)).sum::<u64>(),
+            false => 0,
+        };
+        held += pair_held;
         let Some(root) = root else {
             never += 1; // never run, or the folder was changed since
             first.unknown = true;
+            folders.insert(pair.id.clone(), Content::default());
             continue;
         };
-        failed |= root.params.run_state() == State::Failed;
+        let pair_failed = root.params.run_state() == State::Failed;
+        failed |= pair_failed;
         let patterns: Vec<glob::Pattern> = pair.exclude.iter().filter_map(|p| glob::Pattern::new(p).ok()).collect();
         let skip = |name: &OsStr| patterns.iter().any(|p| p.matches(&name.to_string_lossy()));
         let unsynced = status::unsynced_by_top(&root.path, &root.params, now, &skip);
-        waiting += unsynced.values().sum::<usize>();
-        if root.params.synced_until.is_none() || completed.is_none() {
+        let pair_waiting = unsynced.values().sum::<usize>();
+        waiting += pair_waiting;
+        let pair_never = root.params.synced_until.is_none() || completed.is_none();
+        let complete = !pair_never && pair_waiting == 0 && !pair_failed;
+        folders.insert(pair.id.clone(), Content { synced: complete && pair_held == 0, only_held: complete && pair_held > 0 });
+        if pair_never {
             never += 1;
             match root.params.round {
                 Some(_) => first.add(first_sync_progress(pair, &state, &unsynced)),
@@ -200,7 +219,7 @@ pub fn check(config: &Config, state_dir: &Path, now: i64) -> Verdict {
             }
         }
     };
-    Verdict { synced, headline, detail, waiting, held, last_complete }
+    Verdict { synced, headline, detail, waiting, held, last_complete, folders }
 }
 
 #[cfg(test)]

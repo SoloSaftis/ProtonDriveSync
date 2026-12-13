@@ -19,6 +19,10 @@
 #      on the other side, and nothing is sent or fetched again
 #   6. deletes more on Drive than is removed without asking: everything stays
 #      until it is answered with "changes remove" and "changes keep"
+#   7. runs once more, slowly, with nothing to do: the run is "syncing", and
+#      the folder's entry in the file manager's Places keeps the green check
+# After the steps the Places entry (a made-up one in the round's own home
+# folder, never yours) must show what "proton-drive-sync status" says.
 set -eu
 
 top="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,6 +52,23 @@ EOF
     cat > "$w/config.json" <<EOF
 {"cli_path": "$w/proton-drive", "notifications": false,
  "pairs": [{"id": "default", "enabled": true, "local": "$w/local", "remote": "/my-files"}]}
+EOF
+    # the file manager's Places with an entry for the synced folder, and the pictures it can show
+    places="$w/home/.local/share/user-places.xbel"
+    mkdir -p "$w/home/.local/share/proton-drive-sync/icons"
+    for state in synced syncing failed paused; do : > "$w/home/.local/share/proton-drive-sync/icons/$state.png"; done
+    cat > "$places" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<xbel xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks">
+ <bookmark href="file://$w/other">
+  <title>Other</title>
+  <info><metadata owner="http://freedesktop.org"><bookmark:icon name="folder"/></metadata></info>
+ </bookmark>
+ <bookmark href="file://$w/local">
+  <title>Proton Drive</title>
+  <info><metadata owner="http://freedesktop.org"><bookmark:icon name="folder"/></metadata></info>
+ </bookmark>
+</xbel>
 EOF
     # a Drive with 12 folders, a local folder with 4 of its own and one in common
     python3 -I - "$w" "$i" <<'EOF'
@@ -81,6 +102,12 @@ EOF
     }
     trash="$w/home/.local/share/Trash"
     status() { cat "$w/state/status" 2>/dev/null || echo none; }
+    # what the Places entry of the synced folder shows: synced, syncing, failed or paused
+    places_icon() { grep -A 3 "href=\"file://$w/local\"" "$places" | sed -n 's|.*<bookmark:icon name="[^"]*/\([a-z]*\)\.png"/>.*|\1|p'; }
+    places_shows() {
+        [ "$(places_icon)" = "$2" ] || fail "$1: the Places entry shows '$(places_icon)', expected $2"
+        grep -q '<bookmark:icon name="folder"/>' "$places" || fail "$1: another Places entry was changed"
+    }
     echo "Round $i ($w)"
 
     # 1. broken off
@@ -95,6 +122,7 @@ EOF
     # after a SIGKILL the CLI it had started may still be finishing
     while pgrep -f "$w/" >/dev/null 2>&1; do sleep 0.1; done
     [ "$(status)" != synced ] || fail "a broken-off run must not be synced"
+    places_shows "run 1" syncing
     rm -f "$w/ctl/slow"
 
     # 2. one download and one upload fail
@@ -103,6 +131,7 @@ EOF
     run_sync || true
     [ "$(status)" = failed ] || fail "run 2: status $(status), expected failed"
     [ -f "$w/state/round.json" ] || fail "run 2: the unfinished round was not kept"
+    places_shows "run 2" failed
 
     # 3. clean run
     : > "$w/ctl/fail-download"
@@ -111,6 +140,7 @@ EOF
     [ "$(status)" = synced ] || fail "run 3: status $(status), expected synced"
     [ ! -f "$w/state/round.json" ] || fail "run 3: round.json left behind"
     [ -s "$w/state/synced-until" ] || fail "run 3: synced-until missing"
+    places_shows "run 3" synced
     same_on_both_sides "run 3"
     sent_back=$(grep '^filesystem upload' "$w/ctl/calls" | grep -o '/Drive[0-9]* ' | sort -u | wc -l)
     [ "$sent_back" -le 2 ] || fail "run 3: $sent_back Drive folders were uploaded back"
@@ -175,6 +205,7 @@ EOF
     [ "$(calls upload)" -eq "$up" ] || fail "run 6: something was uploaded"
     [ "$(wc -l < "$w/state/held-paths")" -eq 3 ] || fail "run 6: expected 3 files to wait for a decision"
     program status | grep -q 'Your decision is needed' || fail "run 6: the status does not ask for a decision"
+    places_shows "run 6" paused
     program changes remove Drive06/file0.bin > /dev/null || fail "run 6: changes remove failed"
     program changes keep "$l/Drive07/file0.bin" > /dev/null || fail "run 6: changes keep failed"
     run_sync || fail "run 6 (answers) exited with an error"
@@ -188,6 +219,26 @@ EOF
     [ ! -e "$w/state/held-paths" ] || fail "run 6: something still waits"
     same_on_both_sides "run 6"
     program status | grep -q 'Everything is synced' || fail "run 6: the status is not synced"
+    places_shows "run 6 (last answer)" synced
+
+    # 7. a run with nothing to do: "syncing" for the run, the green check for the folder
+    echo 0.25 > "$w/ctl/slow"
+    run_sync --full &
+    pid=$!
+    seen=0
+    while kill -0 "$pid" 2>/dev/null; do
+        shown="$(places_icon)"
+        if [ "$(status)" = syncing ] && kill -0 "$pid" 2>/dev/null; then
+            seen=$((seen + 1))
+            [ "$shown" = synced ] || fail "run 7: the Places entry shows '$shown' during the run, expected synced"
+        fi
+        sleep 0.2
+    done
+    wait "$pid" || fail "run 7 exited with an error"
+    rm -f "$w/ctl/slow"
+    [ "$seen" -gt 0 ] || fail "run 7: the run was never seen as syncing"
+    [ "$(status)" = synced ] || fail "run 7: status $(status), expected synced"
+    places_shows "run 7" synced
     # (never the trash of the person who runs this)
     ! grep -rqs "$w/" "$real_trash/info" || fail "a file of this round is in your own trash"
 
