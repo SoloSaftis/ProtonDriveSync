@@ -14,6 +14,7 @@ FAKE_CTL holds switches:
   fail-upload     (lines)        top-level names whose upload fails
   login-done      (file exists)  lets a waiting `auth login` finish
   slow            (a number)     seconds each download and upload takes
+  slow-list       (a number)     seconds each listing of a folder takes
   linger          (a number)     seconds a download goes on after writing its files
   fail-list       (lines)        names of folders that cannot be listed
   logout-at       (lines)        names of folders at whose listing the session
@@ -365,6 +366,7 @@ def main(argv):
     if args[:2] in (["filesystem", "download"], ["filesystem", "upload"]):
         pause("slow")
     if args[:2] == ["filesystem", "list"]:
+        pause("slow-list")
         path = resolve(args[2])
         if path == TRASH:
             if os.path.exists(os.path.join(CTL, "fail-trash-list")):

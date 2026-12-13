@@ -101,3 +101,28 @@ pub fn quit(ctx: &Ctx, app: &adw::Application) {
     }
     app.quit();
 }
+
+/// Starts the app again, on its Settings page, without stopping syncing: for
+/// a setting that the window only reads when it is built. A small shell
+/// waits until this process is gone (a second one would only wake it).
+pub fn restart(app: &adw::Application) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec \"$2\" --page settings", "sh"])
+        .arg(std::process::id().to_string())
+        .arg(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe; the shell must outlive the window.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    if command.spawn().is_ok() {
+        app.quit();
+    }
+}

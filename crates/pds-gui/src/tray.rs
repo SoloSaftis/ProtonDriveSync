@@ -138,7 +138,7 @@ impl TrayHandle {
 }
 
 /// Shows the tray icon. `None` if the desktop has no tray.
-pub fn start(ctx: &Rc<Ctx>, window: &adw::ApplicationWindow, app: &adw::Application) -> Option<TrayHandle> {
+pub fn start(ctx: &Rc<Ctx>, window: &gtk::ApplicationWindow, app: &adw::Application) -> Option<TrayHandle> {
     let (tx, rx) = async_channel::unbounded();
     let tray = PdsTray {
         state: "syncing".into(),

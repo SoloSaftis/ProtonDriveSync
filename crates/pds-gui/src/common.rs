@@ -22,7 +22,9 @@ pub enum Auth {
 }
 
 pub struct Ctx {
-    pub window: adw::ApplicationWindow,
+    pub window: gtk::ApplicationWindow,
+    /// The desktop draws this window's title bar (see `Config::title_bar`).
+    pub system_title_bar: bool,
     toasts: adw::ToastOverlay,
     pub config: RefCell<Config>,
     auth: RefCell<Auth>,
@@ -33,9 +35,10 @@ pub struct Ctx {
 type AuthListener = Rc<dyn Fn(&Auth)>;
 
 impl Ctx {
-    pub fn new(window: adw::ApplicationWindow, toasts: adw::ToastOverlay) -> Ctx {
+    pub fn new(window: gtk::ApplicationWindow, system_title_bar: bool, toasts: adw::ToastOverlay) -> Ctx {
         Ctx {
             window,
+            system_title_bar,
             toasts,
             config: RefCell::new(Config::load()),
             auth: RefCell::new(Auth::Checking),

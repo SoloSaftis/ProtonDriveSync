@@ -6,7 +6,7 @@ use adw::prelude::*;
 use gtk::gio;
 
 use pds_core::cli::{self, CliError};
-use pds_core::config::{INTERVAL_MINUTES_MAX, INTERVAL_MINUTES_MIN, REMOVAL_LIMIT_MAX};
+use pds_core::config::{TitleBar, INTERVAL_MINUTES_MAX, INTERVAL_MINUTES_MIN, REMOVAL_LIMIT_MAX};
 use pds_core::{events, paths, systemd};
 
 use crate::common::{self, run_bg, Auth, Ctx};
@@ -278,6 +278,51 @@ pub fn page(ctx: &Rc<Ctx>) -> adw::PreferencesPage {
         });
     }
     page.add(&changes);
+
+    // --- the window
+    let look = adw::PreferencesGroup::builder()
+        .title("Window")
+        .description(
+            "The desktop's title bar has its own buttons, where you have them, with the app's icon and name, like other windows on KDE Plasma. \
+             The window's own is as GNOME apps have it. Automatic: the desktop's on KDE Plasma, the window's own elsewhere.",
+        )
+        .build();
+    let choices = [TitleBar::Auto, TitleBar::System, TitleBar::BuiltIn];
+    let bar_row = adw::ComboRow::builder()
+        .title("Title bar")
+        .model(&gtk::StringList::new(&["Automatic", "The desktop's", "The window's own"]))
+        .selected(choices.iter().position(|choice| *choice == config.title_bar).unwrap_or(0) as u32)
+        .build();
+    let restart_row = adw::ActionRow::builder()
+        .title("Open the window again to see the change")
+        .subtitle("Syncing goes on meanwhile.")
+        .visible(false)
+        .build();
+    let restart = gtk::Button::builder().label("Open again now").valign(gtk::Align::Center).css_classes(["suggested-action"]).build();
+    restart_row.add_suffix(&restart);
+    look.add(&bar_row);
+    look.add(&restart_row);
+    {
+        let (ctx, restart_row) = (ctx.clone(), restart_row.clone());
+        bar_row.connect_selected_notify(move |row| {
+            let choice = choices.get(row.selected() as usize).copied().unwrap_or_default();
+            if ctx.config.borrow().title_bar != choice {
+                ctx.update_config(|c| c.title_bar = choice);
+            }
+            // (only when the window would look different)
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+            restart_row.set_visible(choice.by_system(&desktop) != ctx.system_title_bar);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        restart.connect_clicked(move |_| {
+            if let Some(app) = ctx.window.application().and_downcast::<adw::Application>() {
+                actions::restart(&app);
+            }
+        });
+    }
+    page.add(&look);
 
     // --- account and CLI
     let account = adw::PreferencesGroup::builder()

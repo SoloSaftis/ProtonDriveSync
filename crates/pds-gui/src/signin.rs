@@ -80,7 +80,15 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let centered = gtk::Box::builder().halign(gtk::Align::Center).valign(gtk::Align::Center).vexpand(true).build();
     centered.append(&card);
 
-    let header = adw::HeaderBar::builder().show_title(false).css_classes(["flat"]).build();
+    // (with the desktop's title bar above the window, its buttons are there)
+    let own_buttons = !ctx.system_title_bar;
+    let header = adw::HeaderBar::builder()
+        .show_title(false)
+        .show_start_title_buttons(own_buttons)
+        .show_end_title_buttons(own_buttons)
+        .visible(own_buttons)
+        .css_classes(["flat"])
+        .build();
     let view = adw::ToolbarView::builder().css_classes(["pd-signin"]).build();
     view.add_top_bar(&header);
     view.set_content(Some(&centered));

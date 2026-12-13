@@ -58,6 +58,9 @@ out like Proton Drive's Windows and macOS apps.
   Download or upload photos.
 - **Shared with me:** what others share with you; accept or decline
   invitations.
+- **No waiting for lists:** a synced folder in My files, your photo timeline
+  and what is shared with you are shown at once, as they were last known,
+  while Drive is asked again; what changed is put right a moment later.
 - **Trash:** restore or delete permanently.
 - **Several folders:** sync more than one folder, each both ways, upload only
   or download only, with names to skip (like `node_modules` or `*.iso`).
@@ -203,7 +206,7 @@ window. The helper is for 64-bit Intel and AMD computers.
 | **Photos** | Your photo timeline and albums; download and upload photos. |
 | **Shared with me** | Files others share with you, and invitations. |
 | **Trash** | Restore, delete permanently, empty the trash. |
-| **Settings** | How often to sync, syncing at once when something changes (and the events helper: turn on, sign in, turn off), notifications, tray icon at login, renames, moves and deletions (on or off, and how many files go to the trash without asking), where downloads go, the CLI. |
+| **Settings** | How often to sync, syncing at once when something changes (and the events helper: turn on, sign in, turn off), notifications, tray icon at login, renames, moves and deletions (on or off, and how many files go to the trash without asking), the window's title bar, where downloads go, the CLI. |
 | **Help** | Proton's guides, the log folder, and diagnostic info to copy into a bug report. |
 | **Your account** (bottom of the sidebar) | A menu with **Account and storage** (who is signed in, storage used, type your plan's size, sign out), **About**, Open Drive in the browser, Sign out and Quit. |
 
@@ -237,6 +240,10 @@ finished", and the next sync goes on from there.
 
 **On KDE Plasma**, Dolphin shows the state on the synced folder, on every
 file and folder in it (with the plugin), and on its entry in **Places** if you have one.
+The window has Plasma's own title bar there, with your window buttons where
+you have them and the app's icon and name, like your other windows. Elsewhere
+it has its own, as GNOME apps do. **Settings → Window → Title bar** chooses
+between the two on any desktop.
 **On GNOME**, Files (Nautilus) has no way for other apps to add emblems, so
 the state is shown in the window and the tray. The tray icon on GNOME needs
 the
@@ -558,7 +565,9 @@ No account, no tracking, no analytics. The app talks to nothing but Proton's
 CLI on your computer and, if you set it up, the events helper, which talks
 only to Proton's servers. It keeps its settings in
 `~/.config/proton-drive-sync` and its state (the sync log, recent files,
-storage measurement) in `~/.local/state/proton-drive-sync`. Your Proton login
+storage measurement, and the lists it shows before Drive answers: your photo
+timeline and what is shared with you, forgotten when you sign out) in
+`~/.local/state/proton-drive-sync`. Your Proton login
 is kept by Proton's CLI, not by this app; the helper's own session is kept in
 your system keyring.
 

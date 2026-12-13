@@ -7,6 +7,10 @@
 //! sizes and previews are read only for the day (or album) that is opened, a
 //! few at a time.
 //!
+//! Reading the timeline itself takes many seconds on a large library too. It
+//! is kept (`kept`, with the albums), shown at once the next time, and read
+//! again meanwhile; the page is built anew only if what it shows differs.
+//!
 //! Previews: the CLI has no thumbnail command, so each photo of the open day
 //! is downloaded into the cache (`~/.cache/proton-drive-sync/photos`) and a
 //! small preview is made from it. Previews are kept; the downloaded photos are
@@ -31,6 +35,7 @@ use pds_core::cli::{self, Cancel, Cli, CliError};
 use pds_core::{paths, util};
 
 use crate::common::{self, run_bg, Auth, Ctx};
+use crate::kept;
 
 /// Photos read (details and previews) at once while a day is open.
 const PREVIEW_WORKERS: usize = 3;
@@ -43,7 +48,15 @@ const PREVIEW_SIZE: i32 = 360;
 /// Photo tag of videos in Proton Drive's timeline.
 const VIDEO_TAG: u64 = 2;
 
-#[derive(Debug, Clone)]
+/// The timeline and the albums as they were last read (see `kept`).
+const KEPT_PHOTOS: &str = "photos.json";
+/// How long the timeline counts as what Drive has, once it was read: within
+/// this time, going from page to page does not read it again.
+const FRESH_SECS: i64 = 300;
+/// After a reading that failed, the next one waits this long.
+const RETRY_SECS: i64 = 60;
+
+#[derive(Debug, Clone, PartialEq)]
 struct Photo {
     /// `/photos/<uid>`
     path: String,
@@ -85,11 +98,53 @@ impl Photo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Album {
     path: String,
     name: String,
     count: Option<u64>,
+}
+
+impl Album {
+    fn from_node(node: &Value) -> Option<Album> {
+        let path = cli::album_path(node)?;
+        let name = cli::node_name(node).unwrap_or_else(|| "Album".to_string());
+        let count = node.get("photoCount").or_else(|| node.get("album")?.get("photoCount")).and_then(Value::as_u64);
+        Some(Album { path, name, count })
+    }
+}
+
+/// One entry of the timeline as it is kept: the photo's id, when it was
+/// taken and whether it is a video. (The timeline tells no more.)
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct KeptPhoto {
+    #[serde(rename = "p")]
+    path: String,
+    #[serde(rename = "t", default, skip_serializing_if = "Option::is_none")]
+    taken: Option<String>,
+    #[serde(rename = "v", default, skip_serializing_if = "std::ops::Not::not")]
+    video: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Kept {
+    photos: Vec<KeptPhoto>,
+    #[serde(default)]
+    albums: Vec<Album>,
+}
+
+impl Kept {
+    fn of(timeline: &[Photo], albums: &[Album]) -> Kept {
+        let photos = timeline.iter().map(|photo| KeptPhoto { path: photo.path.clone(), taken: photo.taken.map(|t| t.to_rfc3339()), video: photo.video }).collect();
+        Kept { photos, albums: albums.to_vec() }
+    }
+
+    fn timeline(&self) -> Vec<Photo> {
+        self.photos
+            .iter()
+            .map(|kept| Photo { path: kept.path.clone(), taken: kept.taken.as_deref().and_then(local_time), name: None, size: None, video: kept.video })
+            .collect()
+    }
 }
 
 fn local_time(rfc3339: &str) -> Option<DateTime<Local>> {
@@ -318,6 +373,11 @@ impl Tile {
     }
 }
 
+/// The photos of one day of the timeline, newest first.
+fn day_of(timeline: &[Photo], day: NaiveDate) -> Vec<Photo> {
+    group_by_day(timeline).into_iter().find(|(d, _)| *d == day).map(|(_, photos)| photos).unwrap_or_default()
+}
+
 /// The timeline grouped by the local day the photos were taken, newest first.
 /// Photos without a capture time are left out of the days.
 fn group_by_day(timeline: &[Photo]) -> Vec<(NaiveDate, Vec<Photo>)> {
@@ -345,8 +405,18 @@ struct Inner {
     ctx: Rc<Ctx>,
     view: RefCell<View>,
     loaded: Cell<bool>,
+    /// The timeline as last read, in this run or (kept) an earlier one.
     timeline: RefCell<Option<Vec<Photo>>>,
     albums: RefCell<Vec<Album>>,
+    /// When the timeline was last read from Drive in this run (Unix
+    /// seconds); `0`: not yet, or it changed since.
+    fresh_at: Cell<i64>,
+    /// The timeline is being read from Drive.
+    reading: Cell<bool>,
+    /// It changed while it was being read: read it once more.
+    again: Cell<bool>,
+    /// Bumped when the account signs out: what was asked before is dropped.
+    account: Cell<u64>,
     /// The photos shown now (a day or an album).
     shown: RefCell<Vec<Photo>>,
     /// Bumped whenever the list is rebuilt, so late answers are dropped.
@@ -357,6 +427,9 @@ struct Inner {
     cancels: RefCell<Vec<Cancel>>,
     widget: gtk::Box,
     stack: gtk::Stack,
+    scrolled: gtk::ScrolledWindow,
+    /// Says that the timeline is being read again behind what is shown.
+    checking: gtk::Label,
     /// Albums and days.
     list: gtk::ListBox,
     /// The photos of a day or an album.
@@ -388,8 +461,11 @@ impl Photos {
             .margin_top(6)
             .margin_bottom(6)
             .build();
+        // shown while the timeline is read again behind what is known of it
+        let checking = gtk::Label::builder().css_classes(["dim-label", "caption"]).visible(false).build();
         bar.append(&back);
         bar.append(&crumb);
+        bar.append(&checking);
         bar.append(&download_all);
         bar.append(&upload);
         bar.append(&refresh);
@@ -441,12 +517,18 @@ impl Photos {
             loaded: Cell::new(false),
             timeline: RefCell::new(None),
             albums: RefCell::new(Vec::new()),
+            fresh_at: Cell::new(0),
+            reading: Cell::new(false),
+            again: Cell::new(false),
+            account: Cell::new(0),
             shown: RefCell::new(Vec::new()),
             generation: Cell::new(0),
             stop_details: RefCell::new(Arc::new(AtomicBool::new(false))),
             cancels: RefCell::new(Vec::new()),
             widget,
             stack,
+            scrolled,
+            checking,
             list,
             grid,
             tiles: RefCell::new(Vec::new()),
@@ -460,8 +542,8 @@ impl Photos {
 
         let p = this.clone();
         refresh.connect_clicked(move |_| {
-            // read the timeline again, then show the same day or album
-            p.0.timeline.replace(None);
+            // read the timeline again, and show the same day or album
+            p.0.fresh_at.set(0);
             p.load();
         });
         let p = this.clone();
@@ -484,10 +566,31 @@ impl Photos {
         self.0.widget.clone()
     }
 
+    /// The page is turned to: it reads the photos, or, if it shows a
+    /// timeline that was read a while ago, reads it again behind the page.
     pub fn ensure_loaded(&self) {
-        if !self.0.loaded.replace(true) {
-            self.load();
+        let inner = &self.0;
+        if !inner.loaded.replace(true) {
+            return self.load();
         }
+        let listed = matches!(inner.stack.visible_child_name().as_deref(), Some("list" | "empty"));
+        let in_album = matches!(*inner.view.borrow(), View::Album(_));
+        if listed && !in_album && util::now_secs() - inner.fresh_at.get() >= FRESH_SECS {
+            self.read_timeline();
+        }
+    }
+
+    /// Forgets what this run knows of the photos (the account signed out).
+    pub fn forget(&self) {
+        let inner = &self.0;
+        inner.generation.set(inner.generation.get() + 1);
+        inner.account.set(inner.account.get() + 1);
+        inner.timeline.replace(None);
+        inner.albums.borrow_mut().clear();
+        inner.fresh_at.set(0);
+        inner.checking.set_visible(false);
+        *inner.view.borrow_mut() = View::Root;
+        inner.loaded.set(false);
     }
 
     /// Stops the downloads for previews (the app is quitting).
@@ -528,74 +631,142 @@ impl Photos {
             View::Day(day) => format!("Photos › {}", day_label(*day)),
             View::Album(album) => format!("Photos › {}", album.name),
         });
+        let View::Album(album) = view else {
+            // the timeline as it was last read, in this run or an earlier one
+            if inner.timeline.borrow().is_none() {
+                if let Some(kept) = kept::load::<Kept>(KEPT_PHOTOS) {
+                    inner.timeline.replace(Some(kept.timeline()));
+                    *inner.albums.borrow_mut() = kept.albums;
+                }
+            }
+            let known = inner.timeline.borrow().clone();
+            match known {
+                Some(timeline) => {
+                    self.show_timeline(&timeline, generation);
+                    if util::now_secs() - inner.fresh_at.get() >= FRESH_SECS {
+                        self.read_timeline();
+                    }
+                }
+                None => {
+                    inner.footer.set_text("");
+                    inner.stack.set_visible_child_name("loading");
+                    self.read_timeline();
+                }
+            }
+            return;
+        };
         inner.footer.set_text("");
         inner.stack.set_visible_child_name("loading");
-
-        let cached = inner.timeline.borrow().clone();
         let cli = inner.ctx.cli();
         let this = self.clone();
-        match view {
-            View::Album(album) => {
-                let path = album.path.clone();
-                run_bg(
-                    move || cli?.album_photos(&path),
-                    move |result: Result<Vec<Value>, CliError>| {
-                        if this.0.generation.get() != generation {
-                            return;
-                        }
-                        match result {
-                            Ok(nodes) => {
-                                let photos: Vec<Photo> = nodes.iter().filter_map(Photo::from_node).collect();
-                                this.show_photos(photos, generation);
-                            }
-                            Err(err) => this.show_error(&err),
-                        }
-                    },
-                );
-            }
-            View::Root | View::Day(_) => {
-                let need_albums = matches!(view, View::Root);
-                run_bg(
-                    move || {
-                        let cli = cli?;
-                        let timeline = match cached {
-                            Some(t) => t,
-                            None => cli.photo_timeline()?.iter().filter_map(Photo::from_node).collect(),
-                        };
-                        let albums = if need_albums { Some(cli.album_list()?) } else { None };
-                        Ok((timeline, albums))
-                    },
-                    move |result: Result<(Vec<Photo>, Option<Vec<Value>>), CliError>| {
-                        if this.0.generation.get() != generation {
-                            return;
-                        }
-                        let (timeline, albums) = match result {
-                            Ok(found) => found,
-                            Err(err) => return this.show_error(&err),
-                        };
-                        if let Some(albums) = albums {
-                            *this.0.albums.borrow_mut() = albums
-                                .iter()
-                                .filter_map(|a| {
-                                    let path = cli::album_path(a)?;
-                                    let name = cli::node_name(a).unwrap_or_else(|| "Album".to_string());
-                                    let count = a.get("photoCount").or_else(|| a.get("album")?.get("photoCount")).and_then(Value::as_u64);
-                                    Some(Album { path, name, count })
-                                })
-                                .collect();
-                        }
-                        this.0.timeline.replace(Some(timeline.clone()));
-                        match this.0.view.borrow().clone() {
-                            View::Day(day) => {
-                                let photos = group_by_day(&timeline).into_iter().find(|(d, _)| *d == day).map(|(_, p)| p).unwrap_or_default();
-                                this.show_photos(photos, generation);
-                            }
-                            _ => this.show_root(&timeline),
-                        }
-                    },
-                );
-            }
+        let path = album.path.clone();
+        run_bg(
+            move || cli?.album_photos(&path),
+            move |result: Result<Vec<Value>, CliError>| {
+                if this.0.generation.get() != generation {
+                    return;
+                }
+                match result {
+                    Ok(nodes) => {
+                        let photos: Vec<Photo> = nodes.iter().filter_map(Photo::from_node).collect();
+                        this.show_photos(photos, generation);
+                    }
+                    Err(err) => this.show_error(&err),
+                }
+            },
+        );
+    }
+
+    /// The albums and days, or the photos of the day that is open.
+    fn show_timeline(&self, timeline: &[Photo], generation: u64) {
+        let day = match &*self.0.view.borrow() {
+            View::Day(day) => Some(*day),
+            _ => None,
+        };
+        match day {
+            Some(day) => self.show_photos(day_of(timeline, day), generation),
+            None => self.show_root(timeline),
         }
+    }
+
+    /// Reads the timeline and the albums from Drive, behind what the page
+    /// shows, and builds the page anew if what it shows is no longer so.
+    fn read_timeline(&self) {
+        let inner = &self.0;
+        if inner.reading.replace(true) {
+            // (what is being read may be from before the change that asks)
+            inner.again.set(true);
+            return;
+        }
+        inner.checking.set_label("Checking Proton Drive…");
+        inner.checking.set_visible(inner.timeline.borrow().is_some());
+        let account = inner.account.get();
+        let cli = inner.ctx.cli();
+        let this = self.clone();
+        run_bg(
+            move || {
+                let cli = cli?;
+                let timeline: Vec<Photo> = cli.photo_timeline()?.iter().filter_map(Photo::from_node).collect();
+                let albums: Vec<Album> = cli.album_list()?.iter().filter_map(Album::from_node).collect();
+                Ok((timeline, albums))
+            },
+            move |result: Result<(Vec<Photo>, Vec<Album>), CliError>| {
+                let inner = &this.0;
+                inner.reading.set(false);
+                if inner.account.get() != account {
+                    // signed out meanwhile: this was the account before
+                    if inner.again.replace(false) {
+                        this.read_timeline();
+                    }
+                    return;
+                }
+                inner.checking.set_visible(false);
+                let known = inner.timeline.borrow().clone();
+                let in_album = matches!(*inner.view.borrow(), View::Album(_));
+                let (timeline, albums) = match result {
+                    Ok(found) => found,
+                    // the page stays: it shows what was last known
+                    Err(err) if known.is_some() && err != CliError::NotLoggedIn => {
+                        inner.again.set(false);
+                        inner.fresh_at.set(util::now_secs() - FRESH_SECS + RETRY_SECS);
+                        inner.checking.set_label("As last known: Proton Drive could not be read");
+                        inner.checking.set_visible(!in_album);
+                        return;
+                    }
+                    Err(err) => {
+                        inner.again.set(false);
+                        if !in_album || err == CliError::NotLoggedIn {
+                            this.show_error(&err);
+                        }
+                        return;
+                    }
+                };
+                // does the page show something that is no longer so?
+                let outdated = match (&known, &*inner.view.borrow()) {
+                    (_, View::Album(_)) => false,
+                    (None, _) => true,
+                    (Some(old), View::Root) => *old != timeline || *inner.albums.borrow() != albums,
+                    (Some(old), View::Day(day)) => day_of(old, *day) != day_of(&timeline, *day),
+                };
+                if known.as_ref() != Some(&timeline) || *inner.albums.borrow() != albums {
+                    kept::save(KEPT_PHOTOS, &Kept::of(&timeline, &albums));
+                }
+                inner.timeline.replace(Some(timeline));
+                *inner.albums.borrow_mut() = albums;
+                inner.fresh_at.set(if inner.again.replace(false) { 0 } else { util::now_secs() });
+                if outdated {
+                    // (at the place the list was scrolled to)
+                    let adjustment = inner.scrolled.vadjustment();
+                    let at = adjustment.value();
+                    this.load();
+                    if known.is_some() {
+                        glib::idle_add_local_once(move || adjustment.set_value(at));
+                    }
+                } else if inner.fresh_at.get() == 0 && !in_album {
+                    this.read_timeline();
+                }
+            },
+        );
     }
 
     fn show_error(&self, err: &CliError) {
@@ -892,7 +1063,8 @@ impl Photos {
                             Ok(()) => p.0.ctx.toast("Upload finished"),
                             Err(err) => p.0.ctx.toast(&util::truncate(&err.to_string(), 200)),
                         }
-                        p.0.timeline.replace(None);
+                        // the timeline has more now: it is read again
+                        p.0.fresh_at.set(0);
                         p.load();
                     },
                 );
@@ -911,6 +1083,27 @@ impl Photos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_timeline_is_kept_as_it_was_read() {
+        let nodes = serde_json::json!([
+            {"nodeUid": "a", "captureTime": "2026-12-04T22:03:03.884Z", "tags": [2]},
+            {"nodeUid": "b", "captureTime": "2026-12-01T10:00:00.000Z"},
+            {"nodeUid": "d"}
+        ]);
+        let timeline: Vec<Photo> = nodes.as_array().unwrap().iter().filter_map(Photo::from_node).collect();
+        let albums = vec![Album { path: "/photos/albums/x".into(), name: "Trip".into(), count: Some(3) }];
+        let text = serde_json::to_string(&Kept::of(&timeline, &albums)).unwrap();
+        // ids, times and what is a video; nothing else is there to keep
+        assert!(text.contains(r#"{"p":"/photos/a","t":"#) && text.contains(r#""v":true"#) && text.contains(r#"{"p":"/photos/d"}"#), "{text}");
+        let kept: Kept = serde_json::from_str(&text).unwrap();
+        assert_eq!(kept.timeline(), timeline);
+        assert_eq!(kept.albums, albums);
+        assert_eq!(day_of(&kept.timeline(), timeline[1].taken.unwrap().date_naive()), vec![timeline[1].clone()]);
+        // a file of an earlier version without albums is read as well
+        let old: Kept = serde_json::from_str(r#"{"photos":[{"p":"/photos/z"}]}"#).unwrap();
+        assert_eq!((old.timeline().len(), old.albums.len()), (1, 0));
+    }
 
     #[test]
     fn days_are_local_and_newest_first() {

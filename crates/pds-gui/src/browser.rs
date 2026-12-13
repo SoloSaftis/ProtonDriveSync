@@ -1,32 +1,110 @@
 //! A simple browser for My files, Shared with me and Trash, through the
 //! official CLI. Actions and wording follow VoxHash's proton-drive-desktop.
+//!
+//! A folder that is already known is shown at once, and Drive is asked
+//! meanwhile; what differs is put right when the answer is there. Known are:
+//! a folder that was shown before in this run, a folder of My files that a
+//! folder pair syncs (`pds_core::known`: from the sync's own memory), and
+//! the top of Shared with me as it was last time (`kept`). In My files a
+//! folder is asked for by its id, which takes one request however deep it
+//! lies; by its path, Proton's program asks once for every folder on the way.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use pds_core::cli::{self, Cancel, Cli, CliError};
+use pds_core::config::{Config, REMOTE_ROOT};
 use pds_core::file_status;
-use pds_core::{paths, util};
+use pds_core::{known, paths, util};
 
 use crate::common::{self, run_bg, Auth, Ctx};
+use crate::kept;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Item {
     name: String,
     path: String,
     is_folder: bool,
     size: Option<u64>,
+    /// Empty where it is not known (the sync's memory has no time that is
+    /// Drive's).
     modified: String,
+    /// The item's id on Drive, if known.
+    #[serde(default)]
+    uid: String,
+}
+
+impl Item {
+    /// Size and time, as the row says them.
+    fn details(&self) -> String {
+        if self.is_folder {
+            return "Folder".to_string();
+        }
+        [util::format_size(self.size), self.modified.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    }
 }
 
 pub const SHARED_ROOT: &str = "/shared-with-me";
+/// A page that is turned to again asks Drive again if what it shows was
+/// read this long ago (changes made elsewhere in the app show up then, as
+/// what went to the trash does on the Trash page).
+const AGAIN_SECS: i64 = 30;
+/// The top of Shared with me as it was last read (see `kept`).
+const SHARED_LIST: &str = "shared-with-me.json";
+
+/// What a folder holds: its items and, at the top of Shared with me, the
+/// pending invitations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Listing {
+    items: Vec<Item>,
+    #[serde(default)]
+    invitations: Vec<Invitation>,
+}
+
+impl Listing {
+    fn count(&self) -> String {
+        match self.invitations.len() {
+            0 if self.items.is_empty() => "0 items".to_string(),
+            0 => format!("{} item(s)", self.items.len()),
+            1 => format!("{} item(s) · 1 invitation", self.items.len()),
+            n => format!("{} item(s) · {n} invitations", self.items.len()),
+        }
+    }
+
+    /// The same rows in the same order: only what the rows say of an item
+    /// (its size, its time) may differ.
+    fn same_rows(&self, other: &Listing) -> bool {
+        self.invitations == other.invitations
+            && self.items.len() == other.items.len()
+            && self.items.iter().zip(&other.items).all(|(a, b)| a.path == b.path && a.name == b.name && a.is_folder == b.is_folder)
+    }
+}
+
+fn sort(items: &mut [Item]) {
+    items.sort_by_key(|i| (!i.is_folder, i.name.to_lowercase()));
+}
+
+/// A folder of My files as the sync of a folder pair remembers it, and the
+/// folder's id.
+fn known_listing(config: &Config, path: &str) -> Option<(Listing, String)> {
+    let folder = known::folder(config, path)?;
+    let mut items: Vec<Item> = folder
+        .items
+        .into_iter()
+        .map(|item| Item { path: cli::join_path(path, &item.name), name: item.name, is_folder: item.dir, size: item.size, modified: String::new(), uid: item.uid })
+        .collect();
+    sort(&mut items);
+    Some((Listing { items, invitations: Vec::new() }, folder.uid))
+}
 
 /// A pending invitation to someone else's share.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Invitation {
     uid: String,
     name: String,
@@ -63,10 +141,11 @@ fn items_from(nodes: &[Value], parent: &str) -> Vec<Item> {
                     .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                     .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default(),
+                uid: uid.to_string(),
             }
         })
         .collect();
-    items.sort_by_key(|i| (!i.is_folder, i.name.to_lowercase()));
+    sort(&mut items);
     items
 }
 
@@ -75,24 +154,50 @@ struct Inner {
     root: &'static str,
     path: RefCell<String>,
     loaded: Cell<bool>,
+    /// Bumped whenever another folder is shown or this one is read again, so
+    /// late answers are dropped.
+    generation: Cell<u64>,
+    /// The folders shown in this run, as Drive last told them.
+    seen: RefCell<HashMap<String, Listing>>,
+    /// My files: the ids of folders, by their paths.
+    uids: RefCell<HashMap<String, String>>,
+    /// What the rows show now.
+    shown: RefCell<Listing>,
+    /// When Drive last told what the page shows (Unix seconds).
+    read_at: Cell<i64>,
     widget: gtk::Box,
     stack: gtk::Stack,
+    scrolled: gtk::ScrolledWindow,
     list: gtk::ListBox,
     back: gtk::Button,
     crumb: gtk::Label,
     footer: gtk::Label,
     error: adw::StatusPage,
     sign_in: gtk::Button,
-    /// My files: each item's row, status icon and details, for its sync status.
-    status_rows: RefCell<Vec<StatusRow>>,
+    /// Each item's row, with its details and, in My files, its sync status.
+    rows: RefCell<Vec<Row>>,
     checking: Cell<bool>,
 }
 
-struct StatusRow {
+struct Row {
     path: String,
     row: adw::ActionRow,
-    icon: gtk::Image,
+    /// My files: the icon of the sync status.
+    status: Option<gtk::Image>,
+    /// My files: the status in words, once it was read.
+    words: String,
     details: String,
+}
+
+impl Row {
+    fn say(&self) {
+        let subtitle = match (self.words.is_empty(), self.details.is_empty()) {
+            (true, _) => self.details.clone(),
+            (false, true) => self.words.clone(),
+            (false, false) => format!("{} · {}", self.words, self.details),
+        };
+        self.row.set_subtitle(&glib::markup_escape_text(&subtitle));
+    }
 }
 
 #[derive(Clone)]
@@ -149,18 +254,24 @@ impl Browser {
             root,
             path: RefCell::new(root.to_string()),
             loaded: Cell::new(false),
+            generation: Cell::new(0),
+            seen: RefCell::new(HashMap::new()),
+            uids: RefCell::new(HashMap::new()),
+            shown: RefCell::new(Listing::default()),
+            read_at: Cell::new(0),
             widget,
             stack,
+            scrolled,
             list,
             back,
             crumb,
             footer,
             error,
             sign_in,
-            status_rows: RefCell::new(Vec::new()),
+            rows: RefCell::new(Vec::new()),
             checking: Cell::new(false),
         }));
-        if root == "/my-files" {
+        if root == REMOTE_ROOT {
             // the files change while syncing: their status is read again now and then
             let b = this.clone();
             glib::timeout_add_seconds_local(20, move || {
@@ -203,7 +314,7 @@ impl Browser {
         bar.append(&refresh);
 
         let b = this.clone();
-        refresh.connect_clicked(move |_| b.load());
+        refresh.connect_clicked(move |_| b.reload());
         let b = this.clone();
         this.0.back.connect_clicked(move |_| {
             let parent = cli::split_remote(&b.0.path.borrow()).map(|(parent, _)| parent);
@@ -220,10 +331,39 @@ impl Browser {
         self.0.widget.clone()
     }
 
+    /// The page is turned to: it reads its folder, or, if it shows one that
+    /// was read a while ago, asks Drive again behind it.
     pub fn ensure_loaded(&self) {
-        if !self.0.loaded.replace(true) {
-            self.load();
+        let inner = &self.0;
+        if !inner.loaded.replace(true) {
+            return self.load();
         }
+        let listed = matches!(inner.stack.visible_child_name().as_deref(), Some("list" | "empty"));
+        if listed && util::now_secs() - inner.read_at.get() >= AGAIN_SECS {
+            // (also keeps a second turn to the page from asking once more)
+            inner.read_at.set(util::now_secs());
+            let (path, generation) = self.begin();
+            self.read(path, generation, true);
+        }
+    }
+
+    /// Shows a folder below the top one (`--page files:/my-files/Docs`).
+    pub fn open(&self, path: &str) {
+        let path = path.trim_end_matches('/');
+        if path.strip_prefix(self.0.root).is_some_and(|rest| rest.starts_with('/')) {
+            self.0.loaded.set(true);
+            self.go(path.to_string());
+        }
+    }
+
+    /// Forgets what this run knows of Drive (the account signed out).
+    pub fn forget(&self) {
+        let inner = &self.0;
+        inner.generation.set(inner.generation.get() + 1);
+        inner.seen.borrow_mut().clear();
+        inner.uids.borrow_mut().clear();
+        *inner.path.borrow_mut() = inner.root.to_string();
+        inner.loaded.set(false);
     }
 
     fn go(&self, path: String) {
@@ -231,34 +371,154 @@ impl Browser {
         self.load();
     }
 
-    fn load(&self) {
+    /// Turns to the folder in `path`; what was asked before is dropped.
+    fn begin(&self) -> (String, u64) {
         let inner = &self.0;
         let path = inner.path.borrow().clone();
         inner.back.set_sensitive(path != inner.root);
         inner.crumb.set_text(&path);
-        inner.footer.set_text("");
-        inner.stack.set_visible_child_name("loading");
+        let generation = inner.generation.get() + 1;
+        inner.generation.set(generation);
+        (path, generation)
+    }
+
+    /// Shows the folder: at once if it is known, and as Drive has it now.
+    fn load(&self) {
+        let inner = &self.0;
+        let (path, generation) = self.begin();
+        let seen = inner.seen.borrow().get(&path).cloned();
+        if let Some(listing) = seen {
+            self.show_listing(&listing);
+            return self.read(path, generation, true);
+        }
+        let from_sync = inner.root == REMOTE_ROOT;
+        if !from_sync && path != SHARED_ROOT {
+            return self.read(path, generation, false);
+        }
+        // (what is shown stays for the moment it takes to read what is known)
+        let config = inner.ctx.config.borrow().clone();
+        let (this, asked) = (self.clone(), path.clone());
+        run_bg(
+            move || match from_sync {
+                true => known_listing(&config, &asked),
+                false => kept::load::<Listing>(SHARED_LIST).map(|listing| (listing, String::new())),
+            },
+            move |known| {
+                if this.0.generation.get() != generation {
+                    return; // the user has moved on
+                }
+                let Some((listing, uid)) = known else { return this.read(path, generation, false) };
+                if !uid.is_empty() {
+                    this.0.uids.borrow_mut().insert(path.clone(), uid);
+                }
+                this.show_listing(&listing);
+                this.read(path, generation, true);
+            },
+        );
+    }
+
+    /// Reads the folder from Drive again and shows nothing until it is
+    /// there: asked for, or after a change made here.
+    fn reload(&self) {
+        let (path, generation) = self.begin();
+        self.read(path, generation, false);
+    }
+
+    /// Reads the folder from Drive. `shown`: its rows are on the page already,
+    /// as they were known, and stay there meanwhile.
+    fn read(&self, path: String, generation: u64, shown: bool) {
+        let inner = &self.0;
+        if shown {
+            inner.footer.set_text(&format!("{} · checking Proton Drive…", inner.shown.borrow().count()));
+        } else {
+            inner.footer.set_text("");
+            inner.stack.set_visible_child_name("loading");
+        }
         let cli = inner.ctx.cli();
+        let uid = inner.uids.borrow().get(&path).cloned();
         let this = self.clone();
         let listed = path.clone();
         run_bg(
             move || {
                 let cli = cli?;
-                let nodes = cli.list(&path)?;
+                let by_id = match uid {
+                    Some(uid) => match cli.list(&cli::uid_path(&uid)) {
+                        Ok(nodes) => Some(nodes),
+                        Err(err @ (CliError::NotLoggedIn | CliError::Cancelled | CliError::Io(_))) => return Err(err),
+                        // not reachable by its id: the path says for sure
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
+                let nodes = match by_id {
+                    Some(nodes) => nodes,
+                    None => cli.list(&path)?,
+                };
                 // pending invitations are listed above what is already shared
                 let invitations = if path == SHARED_ROOT { cli.invitation_list()? } else { Vec::new() };
                 Ok((nodes, invitations))
             },
             move |result: Result<(Vec<Value>, Vec<Value>), CliError>| {
-                if *this.0.path.borrow() != listed {
+                if this.0.generation.get() != generation {
                     return; // the user has moved on
                 }
                 match result {
-                    Ok((nodes, invitations)) => this.show_items(items_from(&nodes, &listed), invitations_from(&invitations)),
+                    Ok((nodes, invitations)) => {
+                        this.0.read_at.set(util::now_secs());
+                        let listing = Listing { items: items_from(&nodes, &listed), invitations: invitations_from(&invitations) };
+                        this.0.seen.borrow_mut().insert(listed.clone(), listing.clone());
+                        if listed == SHARED_ROOT {
+                            kept::save(SHARED_LIST, &listing);
+                        }
+                        match shown {
+                            true => this.put_right(&listing),
+                            false => this.show_listing(&listing),
+                        }
+                    }
+                    // the rows stay: they are what was last known
+                    Err(err) if shown && err != CliError::NotLoggedIn => {
+                        this.0.footer.set_text(&format!("{} · as last known: Proton Drive could not be read", this.0.shown.borrow().count()));
+                        this.0.ctx.toast(&util::truncate(&err.to_string(), 200));
+                    }
                     Err(err) => this.show_error(&err),
                 }
             },
         );
+    }
+
+    /// The rows show the folder as it was known; `listing` is what Drive has.
+    fn put_right(&self, listing: &Listing) {
+        let inner = &self.0;
+        if !inner.shown.borrow().same_rows(listing) {
+            // other rows: built anew, at the place the list was scrolled to
+            let adjustment = inner.scrolled.vadjustment();
+            let at = adjustment.value();
+            self.show_listing(listing);
+            glib::idle_add_local_once(move || adjustment.set_value(at));
+            return;
+        }
+        for (row, item) in inner.rows.borrow_mut().iter_mut().zip(&listing.items) {
+            let details = item.details();
+            if row.details != details {
+                row.details = details;
+                row.say();
+            }
+        }
+        self.note_ids(listing);
+        *inner.shown.borrow_mut() = listing.clone();
+        inner.footer.set_text(&listing.count());
+    }
+
+    /// My files: remembers the ids of the folders in a listing, by which
+    /// they are asked for.
+    fn note_ids(&self, listing: &Listing) {
+        if self.0.root != REMOTE_ROOT {
+            return;
+        }
+        let mut uids = self.0.uids.borrow_mut();
+        for item in listing.items.iter().filter(|item| item.is_folder && !item.uid.is_empty()) {
+            uids.insert(item.path.clone(), item.uid.clone());
+        }
     }
 
     fn show_error(&self, err: &CliError) {
@@ -267,6 +527,9 @@ impl Browser {
         if signed_out {
             self.sign_in();
         }
+        inner.list.remove_all();
+        inner.rows.borrow_mut().clear();
+        *inner.shown.borrow_mut() = Listing::default();
         inner.error.set_title(if signed_out { "Sign in required" } else { "Could not read Proton Drive" });
         inner.error.set_description(Some(&glib::markup_escape_text(&if signed_out {
             "Sign in to see your files.".to_string()
@@ -277,15 +540,19 @@ impl Browser {
         inner.stack.set_visible_child_name("error");
     }
 
-    fn show_items(&self, items: Vec<Item>, invitations: Vec<Invitation>) {
+    fn show_listing(&self, listing: &Listing) {
         let inner = &self.0;
+        let (items, invitations) = (&listing.items, &listing.invitations);
         inner.list.remove_all();
+        inner.rows.borrow_mut().clear();
+        *inner.shown.borrow_mut() = listing.clone();
+        self.note_ids(listing);
         if items.is_empty() && invitations.is_empty() {
-            inner.footer.set_text("0 items");
+            inner.footer.set_text(&listing.count());
             inner.stack.set_visible_child_name("empty");
             return;
         }
-        for invite in &invitations {
+        for invite in invitations {
             let subtitle = match &invite.from {
                 Some(from) => format!("Invitation from {from}"),
                 None => "Invitation".to_string(),
@@ -321,27 +588,24 @@ impl Browser {
             inner.list.append(&row);
         }
         let in_trash = inner.root == "/trash";
-        let with_status = inner.root == "/my-files";
-        let mut status_rows = Vec::new();
-        for item in &items {
-            let subtitle = if item.is_folder {
-                "Folder".to_string()
-            } else {
-                [util::format_size(item.size), item.modified.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
-            };
+        let with_status = inner.root == REMOTE_ROOT;
+        let mut rows = Vec::new();
+        for item in items {
+            let details = item.details();
             let row = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(&item.name))
-                .subtitle(subtitle)
+                .subtitle(glib::markup_escape_text(&details))
                 .title_lines(1)
                 .build();
             let icon = if item.is_folder { gtk::Image::from_icon_name("folder") } else { gtk::Image::from_gicon(&common::file_icon(&item.name)) };
             icon.set_pixel_size(24);
             row.add_prefix(&icon);
-            if with_status {
+            let status = with_status.then(|| {
                 let status = gtk::Image::builder().pixel_size(16).valign(gtk::Align::Center).css_classes(["pd-file-status"]).build();
                 row.add_suffix(&status);
-                status_rows.push(StatusRow { path: item.path.clone(), row: row.clone(), icon: status, details: row.subtitle().map(|s| s.to_string()).unwrap_or_default() });
-            }
+                status
+            });
+            rows.push(Row { path: item.path.clone(), row: row.clone(), status, words: String::new(), details });
             if item.is_folder && !in_trash {
                 row.set_activatable(true);
                 row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
@@ -355,15 +619,11 @@ impl Browser {
             row.add_suffix(&menu);
             inner.list.append(&row);
         }
-        *inner.status_rows.borrow_mut() = status_rows;
+        *inner.rows.borrow_mut() = rows;
         if with_status {
             self.check_status();
         }
-        inner.footer.set_text(&match invitations.len() {
-            0 => format!("{} item(s)", items.len()),
-            1 => format!("{} item(s) · 1 invitation", items.len()),
-            n => format!("{} item(s) · {n} invitations", items.len()),
-        });
+        inner.footer.set_text(&listing.count());
         inner.stack.set_visible_child_name("list");
     }
 
@@ -374,7 +634,7 @@ impl Browser {
         if inner.checking.replace(true) {
             return;
         }
-        let wanted: Vec<String> = inner.status_rows.borrow().iter().map(|r| r.path.clone()).collect();
+        let wanted: Vec<String> = inner.rows.borrow().iter().map(|r| r.path.clone()).collect();
         let config = pds_core::config::Config::load();
         let this = self.clone();
         run_bg(
@@ -388,13 +648,19 @@ impl Browser {
             },
             move |found| {
                 this.0.checking.set(false);
-                for row in this.0.status_rows.borrow().iter() {
-                    let Some((_, status)) = found.iter().find(|(path, _)| *path == row.path) else { continue };
-                    let (icon, words) = status.describe();
-                    row.icon.set_icon_name(Some(icon));
-                    row.icon.set_tooltip_text(Some(words));
-                    let subtitle = if row.details.is_empty() { words.to_string() } else { format!("{words} · {}", row.details) };
-                    row.row.set_subtitle(&glib::markup_escape_text(&subtitle));
+                let found: HashMap<String, _> = found.into_iter().collect();
+                for row in this.0.rows.borrow_mut().iter_mut() {
+                    let (Some(status), Some(icon)) = (found.get(&row.path), &row.status) else { continue };
+                    let (name, words) = status.describe();
+                    icon.set_icon_name(Some(name));
+                    icon.set_tooltip_text(Some(words));
+                    row.words = words.to_string();
+                    row.say();
+                }
+                // rows that came while this was read are read now
+                let more = this.0.rows.borrow().iter().any(|row| row.status.is_some() && !found.contains_key(&row.path));
+                if more {
+                    this.check_status();
                 }
             },
         );
@@ -498,7 +764,7 @@ impl Browser {
                     Ok(()) => this.0.ctx.toast(done),
                     Err(err) => this.0.ctx.toast(&util::truncate(&err.to_string(), 200)),
                 }
-                this.load();
+                this.reload();
             },
         );
     }
@@ -518,7 +784,14 @@ impl Browser {
                     Ok(()) => this.0.ctx.toast(&done),
                     Err(err) => this.0.ctx.toast(&util::truncate(&err.to_string(), 200)),
                 }
-                this.load();
+                // (it may have taken long: the rows stay while Drive is asked)
+                match this.0.stack.visible_child_name().as_deref() {
+                    Some("list") => {
+                        let (path, generation) = this.begin();
+                        this.read(path, generation, true);
+                    }
+                    _ => this.reload(),
+                }
             },
         );
     }
@@ -589,5 +862,60 @@ impl Browser {
             }
         });
         dialog.present(Some(&self.0.ctx.window));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str, folder: bool, size: Option<u64>, modified: &str) -> Item {
+        Item { name: name.into(), path: cli::join_path("/my-files", name), is_folder: folder, size, modified: modified.into(), uid: String::new() }
+    }
+
+    #[test]
+    fn rows_are_built_anew_only_when_other_items_are_there() {
+        // as the sync remembers a folder: no times, and no size for a file that waits
+        let known = Listing { items: vec![item("Docs", true, None, ""), item("a.txt", false, Some(5), ""), item("b.txt", false, None, "")], invitations: Vec::new() };
+        let mut drive = known.clone();
+        drive.items[1].modified = "2026-12-01 10:00".into();
+        drive.items[2].size = Some(9);
+        drive.items[0].uid = "d1".into();
+        assert!(known.same_rows(&drive) && known != drive);
+        assert_eq!(drive.items[1].details(), "5 B · 2026-12-01 10:00");
+        assert_eq!((known.items[0].details(), known.items[2].details()), ("Folder".to_string(), "—".to_string()));
+
+        let mut renamed = drive.clone();
+        renamed.items[1] = item("c.txt", false, Some(5), "");
+        let mut fewer = drive.clone();
+        fewer.items.pop();
+        let mut became_folder = drive.clone();
+        became_folder.items[1].is_folder = true;
+        let mut invited = drive.clone();
+        invited.invitations.push(Invitation { uid: "i".into(), name: "Shared".into(), from: None });
+        for other in [&renamed, &fewer, &became_folder, &invited] {
+            assert!(!known.same_rows(other));
+        }
+        assert_eq!((known.count(), invited.count()), ("3 item(s)".to_string(), "3 item(s) · 1 invitation".to_string()));
+        assert_eq!(Listing::default().count(), "0 items");
+    }
+
+    #[test]
+    fn a_kept_listing_is_read_back() {
+        let listing = Listing { items: vec![item("a.txt", false, Some(5), "2026-12-01 10:00")], invitations: vec![Invitation { uid: "i".into(), name: "Shared".into(), from: Some("someone@example.com".into()) }] };
+        let text = serde_json::to_string(&listing).unwrap();
+        assert_eq!(serde_json::from_str::<Listing>(&text).unwrap(), listing);
+    }
+
+    #[test]
+    fn items_keep_their_ids_and_sort_folders_first() {
+        let nodes = serde_json::json!([
+            {"uid": "f1", "type": "file", "name": {"ok": true, "value": "b.txt"}},
+            {"uid": "d1", "type": "folder", "name": {"ok": true, "value": "Zeta"}},
+            {"uid": "f2", "type": "file", "name": {"ok": true, "value": "A.txt"}}
+        ]);
+        let items = items_from(nodes.as_array().unwrap(), "/my-files/Top");
+        let got: Vec<(&str, &str, &str)> = items.iter().map(|i| (i.name.as_str(), i.uid.as_str(), i.path.as_str())).collect();
+        assert_eq!(got, [("Zeta", "d1", "/my-files/Top/Zeta"), ("A.txt", "f2", "/my-files/Top/A.txt"), ("b.txt", "f1", "/my-files/Top/b.txt")]);
     }
 }

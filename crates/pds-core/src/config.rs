@@ -25,6 +25,33 @@ pub const REMOVAL_LIMIT_DEFAULT: u32 = 100;
 /// The largest value the settings take for it (0 means: always ask first).
 pub const REMOVAL_LIMIT_MAX: u32 = 100_000;
 
+/// Who draws the window's title bar: the row with the app's name and the
+/// buttons to close and minimize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TitleBar {
+    /// The desktop's on KDE Plasma, the window's own elsewhere.
+    #[default]
+    Auto,
+    /// The desktop's: its buttons, where it has them, with the app's icon
+    /// and name, as other windows on KDE Plasma.
+    System,
+    /// The window's own, as GNOME apps have it.
+    BuiltIn,
+}
+
+impl TitleBar {
+    /// Whether the desktop draws the title bar. `desktop`: what
+    /// `XDG_CURRENT_DESKTOP` says (names separated by colons).
+    pub fn by_system(self, desktop: &str) -> bool {
+        match self {
+            TitleBar::Auto => desktop.split(':').any(|name| name.eq_ignore_ascii_case("KDE")),
+            TitleBar::System => true,
+            TitleBar::BuiltIn => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Direction {
@@ -119,6 +146,8 @@ pub struct Config {
     /// or, with the events helper, on Drive (see [`crate::watch`]). Off:
     /// only the timer starts syncs.
     pub watch: bool,
+    /// The window's title bar: the desktop's or the window's own.
+    pub title_bar: TitleBar,
     /// Where files removed by a sync go instead of the desktop's trash (not
     /// a setting: the tests use it).
     #[serde(skip)]
@@ -140,6 +169,7 @@ impl Default for Config {
             sync_moves_and_deletions: true,
             events_path: String::new(),
             watch: true,
+            title_bar: TitleBar::Auto,
             trash_home: None,
         }
     }
@@ -311,6 +341,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desktop_draws_the_title_bar_on_plasma_unless_told_otherwise() {
+        assert!(TitleBar::Auto.by_system("KDE") && TitleBar::Auto.by_system("ubuntu:kde"));
+        assert!(!TitleBar::Auto.by_system("GNOME") && !TitleBar::Auto.by_system("") && !TitleBar::Auto.by_system("ubuntu:GNOME"));
+        assert!(TitleBar::System.by_system("GNOME") && !TitleBar::BuiltIn.by_system("KDE"));
+        // an older settings file has no such entry; a written one is read back
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.title_bar, TitleBar::Auto);
+        let chosen: Config = serde_json::from_str(r#"{"title_bar": "built-in"}"#).unwrap();
+        assert_eq!(chosen.title_bar, TitleBar::BuiltIn);
+        assert!(serde_json::to_string(&chosen).unwrap().contains(r#""title_bar":"built-in""#));
+    }
 
     fn pair(id: &str, local: &str, remote: &str) -> Pair {
         Pair { id: id.into(), local: local.into(), remote: remote.into(), ..Pair::default() }

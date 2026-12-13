@@ -11,6 +11,7 @@ mod common;
 mod held;
 mod help;
 mod icons;
+mod kept;
 mod meter;
 mod pair_dialog;
 mod photos;
@@ -52,6 +53,8 @@ struct Options {
     screenshot: Option<String>,
     /// Seconds before the screenshot (default 4).
     screenshot_delay: u32,
+    /// Development aid: the window's height, to get a long page into one picture.
+    height: Option<i32>,
     /// What to show first: one of `PAGES`' names
     /// (`photos:YYYY-MM-DD` opens the photos of that day, `sync:held` the
     /// list of the files that wait for a decision).
@@ -59,7 +62,7 @@ struct Options {
 }
 
 /// Renders the window's contents to a PNG file, without needing a screenshot tool.
-fn save_screenshot(window: &adw::ApplicationWindow, file: &str) -> Result<(), String> {
+fn save_screenshot(window: &gtk::ApplicationWindow, file: &str) -> Result<(), String> {
     let (width, height) = (window.width() as f64, window.height() as f64);
     let snapshot = gtk::Snapshot::new();
     gtk::WidgetPaintable::new(Some(window)).snapshot(&snapshot, width, height);
@@ -91,14 +94,25 @@ const PAGES: [(&str, &str, &str); 10] = [
 const IN_MENU: [&str; 2] = ["account", "about"];
 
 fn build_window(app: &adw::Application, options: &Options) {
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title(pds_core::APP_NAME)
-        .default_width(1080)
-        .default_height(760)
-        .build();
+    // The title bar: the desktop's (KDE Plasma draws it, with its own
+    // buttons, the app's icon and name) or the window's own. A plain GTK
+    // window without a title bar of its own is given the desktop's; a
+    // libadwaita window never is. (The pictures for the README are the same
+    // on every desktop: there, only an explicit choice counts.)
+    let title_bar = pds_core::config::Config::load().title_bar;
+    let desktop = if options.screenshot.is_some() { String::new() } else { std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default() };
+    let system_title_bar = title_bar.by_system(&desktop);
     let toasts = adw::ToastOverlay::new();
-    let ctx = Rc::new(Ctx::new(window.clone(), toasts.clone()));
+    let window: gtk::ApplicationWindow = if system_title_bar {
+        let window = gtk::ApplicationWindow::builder().application(app).title(pds_core::APP_NAME).default_width(1080).default_height(options.height.unwrap_or(760)).build();
+        window.set_child(Some(&toasts));
+        window
+    } else {
+        let window = adw::ApplicationWindow::builder().application(app).title(pds_core::APP_NAME).default_width(1080).default_height(options.height.unwrap_or(760)).build();
+        window.set_content(Some(&toasts));
+        window.upcast()
+    };
+    let ctx = Rc::new(Ctx::new(window.clone(), system_title_bar, toasts.clone()));
 
     // --- pages
     let stack = gtk::Stack::builder().hexpand(true).build();
@@ -120,7 +134,11 @@ fn build_window(app: &adw::Application, options: &Options) {
     stack.add_named(&gtk::ScrolledWindow::builder().child(&help::help_page(&ctx)).build(), Some("help"));
 
     let page_title = gtk::Label::builder().css_classes(["pd-page-title"]).margin_start(14).build();
-    let header = adw::HeaderBar::builder().show_title(false).build();
+    let header = adw::HeaderBar::builder()
+        .show_title(false)
+        .show_start_title_buttons(!system_title_bar)
+        .show_end_title_buttons(!system_title_bar)
+        .build();
     header.pack_start(&page_title);
     let content = adw::ToolbarView::new();
     content.add_top_bar(&header);
@@ -146,13 +164,15 @@ fn build_window(app: &adw::Application, options: &Options) {
     }
     {
         // Drive is only read when its page is first shown
-        let (stack, page_title, files, photos, shared, trash) =
-            (stack.clone(), page_title.clone(), files.clone(), photos.clone(), shared.clone(), trash.clone());
+        let (stack, page_title, files, photos, shared, trash, header) =
+            (stack.clone(), page_title.clone(), files.clone(), photos.clone(), shared.clone(), trash.clone(), header.clone());
         nav.connect_row_selected(move |_, row| {
             let Some((name, title, _)) = row.and_then(|r| PAGES.get(r.index() as usize).copied()) else { return };
             stack.set_visible_child_name(name);
             // Activity has its own large title, as in Proton's app
             page_title.set_label(if name == "sync" { "" } else { title });
+            // (without buttons in it, the row above Activity would be empty)
+            header.set_visible(!(system_title_bar && name == "sync"));
             match name {
                 "files" => files.ensure_loaded(),
                 "photos" => photos.ensure_loaded(),
@@ -206,7 +226,12 @@ fn build_window(app: &adw::Application, options: &Options) {
         .css_classes(["pd-sidebar"])
         .build();
     let sidebar_box = &side_column;
-    sidebar_box.append(&gtk::WindowHandle::builder().child(&brand).build());
+    if system_title_bar {
+        // the app's icon and name are in the title bar
+        nav.set_margin_top(10);
+    } else {
+        sidebar_box.append(&gtk::WindowHandle::builder().child(&brand).build());
+    }
     sidebar_box.append(&nav);
     sidebar_box.append(&gtk::Separator::builder().css_classes(["pd-sidebar-sep"]).build());
     sidebar_box.append(&side_status);
@@ -224,7 +249,6 @@ fn build_window(app: &adw::Application, options: &Options) {
     root.add_named(&main_view, Some("main"));
     root.add_named(&signin::build(&ctx), Some("signin"));
     toasts.set_child(Some(&root));
-    window.set_content(Some(&toasts));
     {
         let (root, files, photos, shared, trash, stack) =
             (root.clone(), files.clone(), photos.clone(), shared.clone(), trash.clone(), stack.clone());
@@ -239,6 +263,14 @@ fn build_window(app: &adw::Application, options: &Options) {
             account_mail.set_label(&mail);
             avatar.set_text(Some(&name));
             root.set_visible_child_name(if *auth == Auth::SignedOut { "signin" } else { "main" });
+            if *auth == Auth::SignedOut {
+                // the next account must not be shown what this one had
+                kept::forget_all();
+                for browser in [&files, &shared, &trash] {
+                    browser.forget();
+                }
+                photos.forget();
+            }
             if matches!(auth, Auth::SignedIn(_)) {
                 // a page that showed "sign in required" reads Drive again
                 match stack.visible_child_name().as_deref() {
@@ -351,6 +383,10 @@ fn build_window(app: &adw::Application, options: &Options) {
             show_page("photos");
             photos.open_day(day);
         }
+        Some(("files", folder)) => {
+            show_page("files");
+            files.open(folder);
+        }
         Some(("sync", _)) => show_page("sync"),
         _ => show_page(page),
     }
@@ -369,6 +405,9 @@ fn build_window(app: &adw::Application, options: &Options) {
     if let Some(file) = options.screenshot.clone() {
         let (window, app) = (window.clone(), app.clone());
         glib::timeout_add_seconds_local_once(options.screenshot_delay.max(1), move || {
+            // (GTK marks a window whose title bar it draws itself)
+            let drawn_by = if window.has_css_class("csd") || window.has_css_class("solid-csd") { "the window" } else { "the desktop" };
+            println!("title bar drawn by {drawn_by}");
             match save_screenshot(&window, &file) {
                 Ok(()) => println!("saved {file}"),
                 Err(e) => eprintln!("screenshot failed: {e}"),
@@ -387,6 +426,7 @@ fn main() -> glib::ExitCode {
             "--no-tray" => options.no_tray = true,
             "--screenshot" => options.screenshot = args.next(),
             "--screenshot-delay" => options.screenshot_delay = args.next().and_then(|s| s.parse().ok()).unwrap_or(4),
+            "--height" => options.height = args.next().and_then(|s| s.parse().ok()),
             "--page" => options.page = args.next(),
             "--version" => {
                 println!("proton-drive-sync-gui {}", pds_core::VERSION);
@@ -394,7 +434,7 @@ fn main() -> glib::ExitCode {
             }
             other => {
                 eprintln!("proton-drive-sync-gui: unknown option {other}");
-                eprintln!("Options: --background  --no-tray  --page sync[:held]|computer|files|photos[:YYYY-MM-DD]|shared|trash|settings|account|about|help  --screenshot FILE.png");
+                eprintln!("Options: --background  --no-tray  --page sync[:held]|computer|files[:/my-files/FOLDER]|photos[:YYYY-MM-DD]|shared|trash|settings|account|about|help  --screenshot FILE.png  --height PIXELS");
                 return glib::ExitCode::from(2);
             }
         }

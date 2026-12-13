@@ -13,6 +13,7 @@ pub mod engine;
 pub mod events;
 pub mod file_status;
 pub mod history;
+pub mod known;
 pub mod links;
 pub mod notify;
 pub mod paths;
