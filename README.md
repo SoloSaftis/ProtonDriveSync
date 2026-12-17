@@ -87,6 +87,13 @@ December 2026:
   trash of this computer. Edited on both sides, both are kept. Before, a
   file that was already here was never updated from Drive. See
   [Renames, moves and deletions](#renames-moves-and-deletions).
+- **You are told when the events helper is signed out.** Its sign-in can
+  end on its own, and then every sync takes longer. The **Activity** page
+  and the tray menu now say so, with a **Sign in** button. Before, only the
+  system log did.
+- **Pausing no longer shows errors.** Pausing during a sync used to list
+  "could not look at … (SIGTERM)" errors for the folders being looked at.
+  It now ends the sync cleanly.
 - **AI agents can use the app (optional).** `proton-drive-sync mcp` offers
   every command to an AI agent such as Claude Code or Claude Desktop. Nothing
   uses it unless you set an agent up to start it. The version before it is
@@ -729,9 +736,12 @@ second time you open them. If Drive cannot be reached, the list stays and
 says "as last known". **Refresh** (the round arrow) reads the page anew.
 
 **The events helper is "not signed in" or "does not answer".** Its session
-is separate from the CLI's and can end on its own. Sign it in again under
-**Settings → Changes at once** or with `proton-drive-sync events sign-in`.
-Until then syncing goes on as without the helper.
+is separate from the CLI's and can end on its own. The **Activity** page and
+the tray menu then say "The events helper is signed out". Sign it in again
+with **Sign in** there, under **Settings → Changes at once**, or with
+`proton-drive-sync events sign-in`. Until then syncing goes on as without
+the helper, and each sync takes longer: it looks through more Drive folders
+to find what changed.
 
 **The watcher says "the system watches no more folders than that".** Linux
 limits how many folders one user's programs may watch. The watcher then
