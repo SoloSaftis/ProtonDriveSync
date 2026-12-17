@@ -84,7 +84,9 @@ December 2026:
 
 - **The Dolphin emblems install themselves.** The green checks and the other
   sync emblems in Dolphin no longer need a `sudo` command: the installer puts
-  the plugin in your own folder, and they appear after your next login.
+  the plugin in your own folder, and they appear after your next login. If
+  another Dolphin add-on sets Dolphin's plugin folder, the installer adds
+  this one to it, and the window tells you when Dolphin runs without them.
 - **Files edited on Drive come down.** A file you edit on another computer
   or on drive.proton.me now replaces the older copy here, which goes to the
   trash of this computer. Edited on both sides, both are kept. Before, a
@@ -795,9 +797,12 @@ installer says when the plugin in the download does not fit your Qt.
 Another Dolphin add-on can also hide it: one that starts Dolphin with
 `QT_PLUGIN_PATH` set to its own folder only (in a Dolphin launcher in
 `~/.local/share/applications`, or a `plasma-dolphin.service` setting)
-replaces this app's folder instead of adding to it. Add
-`:$HOME/.local/lib/qt6/plugins` (with your home folder written out) to that
-value, then close all Dolphin windows and open Dolphin again.
+replaces this app's folder instead of adding to it. The installer finds
+these and adds this app's folder to them (keeping a copy of each file in
+`~/.local/share/proton-drive-sync/overrides-backup`; `--uninstall` takes it
+out again), and the window says so when a Dolphin runs without the sync
+emblems. Run the installer again after installing such an add-on, then close
+all Dolphin windows and open Dolphin again.
 
 **Dolphin shows green, but the window says it is not synced yet.** During the
 first sync that is as it should be. Green means that what is in a folder on

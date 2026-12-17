@@ -30,6 +30,12 @@ pub const PAUSED_TEXT: &str = "Syncing is paused. Click Resume sync to sync agai
 pub const DOLPHIN_NOTICE: &str = "Dolphin windows that were open while Proton Drive was updated still use the \
      older emblems, so their green marks can be wrong. Close every Dolphin window and open Dolphin again.";
 
+/// Shown while a Dolphin window runs without the emblem plugin.
+pub const NO_PLUGIN_NOTICE: &str = "A Dolphin window was started without the sync emblem plugin, so it shows no \
+     sync marks. If you just installed Proton Drive Sync, log out and in again. If it stays, another Dolphin \
+     add-on sets Dolphin's plugin folder: run the installer again (it adds this app's folder there), then \
+     close every Dolphin window and open Dolphin again.";
+
 /// Shown while the events helper is found signed out.
 pub const EVENTS_NOTICE: &str = "Proton Drive does not tell this computer what changed, so every sync \
      looks through many more Drive folders and takes longer. Sign the events helper in again to fix it.";
@@ -84,6 +90,7 @@ struct Snapshot {
     verdict: Option<Verdict>,
     /// Dolphin windows still showing an older emblem plugin's marks.
     old_dolphins: usize,
+    plain_dolphins: usize,
     /// Files that are here and no longer on Drive, and wait for the
     /// person's decision.
     held: Vec<held::HeldView>,
@@ -125,6 +132,7 @@ impl Snapshot {
             recent_changed: util::mtime_nanos(&state_dir.join("recent.json")),
             verdict: None,
             old_dolphins: 0,
+            plain_dolphins: 0,
             held: held::read(&config),
         }
     }
@@ -406,6 +414,7 @@ struct Inner {
     held_notice: Rc<held::Notice>,
     gone_notice: Rc<held::Notice>,
     dolphin_notice: gtk::Box,
+    no_plugin_notice: gtk::Box,
     events_notice: gtk::Box,
     files: gtk::ListBox,
     files_stack: gtk::Stack,
@@ -425,6 +434,7 @@ struct Inner {
     // the verdict, worked out off the GUI thread
     verdict: RefCell<Option<Verdict>>,
     old_dolphins: Cell<usize>,
+    plain_dolphins: Cell<usize>,
     checking: Cell<bool>,
     checked: Cell<Option<std::time::Instant>>,
 }
@@ -473,6 +483,17 @@ impl SyncPage {
         dolphin_notice.append(
             &gtk::Label::builder()
                 .label(DOLPHIN_NOTICE)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .build(),
+        );
+
+        let no_plugin_notice = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).visible(false).css_classes(["pd-notice"]).build();
+        no_plugin_notice.append(&gtk::Label::builder().label("Dolphin shows no sync marks").xalign(0.0).css_classes(["heading"]).build());
+        no_plugin_notice.append(
+            &gtk::Label::builder()
+                .label(NO_PLUGIN_NOTICE)
                 .xalign(0.0)
                 .wrap(true)
                 .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -539,6 +560,7 @@ impl SyncPage {
         activity.append(&held_notice.widget);
         activity.append(&gone_notice.widget);
         activity.append(&dolphin_notice);
+        activity.append(&no_plugin_notice);
         activity.append(&events_notice);
         let table = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(true).build();
         table.append(&head);
@@ -595,6 +617,7 @@ impl SyncPage {
             held_notice,
             gone_notice,
             dolphin_notice,
+            no_plugin_notice,
             events_notice,
             files,
             files_stack,
@@ -611,6 +634,7 @@ impl SyncPage {
             tray: RefCell::new(None),
             verdict: RefCell::new(None),
             old_dolphins: Cell::new(0),
+            plain_dolphins: Cell::new(0),
             checking: Cell::new(false),
             checked: Cell::new(None),
         }));
@@ -711,6 +735,7 @@ impl SyncPage {
         self.check_verdict(&snapshot);
         snapshot.verdict = inner.verdict.borrow().clone();
         snapshot.old_dolphins = inner.old_dolphins.get();
+        snapshot.plain_dolphins = inner.plain_dolphins.get();
         if !redraw_times && inner.shown.borrow().as_ref() == Some(&snapshot) {
             return;
         }
@@ -752,6 +777,7 @@ impl SyncPage {
         inner.held_notice.show(&snapshot.held);
         inner.gone_notice.show(&snapshot.held);
         inner.dolphin_notice.set_visible(snapshot.old_dolphins > 0);
+        inner.no_plugin_notice.set_visible(snapshot.plain_dolphins > 0);
         inner.events_notice.set_visible(snapshot.events_signed_out);
 
         let old = inner.shown.borrow().clone();
@@ -795,16 +821,17 @@ impl SyncPage {
                 if IN_FILE_MANAGER.load(std::sync::atomic::Ordering::Relaxed) {
                     pds_core::shown::show_with(&config, &state_dir, engine::is_running(&state_dir), &verdict);
                 }
-                (verdict, pds_core::desktop::dolphins_with_old_plugin())
+                (verdict, pds_core::desktop::dolphins_with_old_plugin(), pds_core::desktop::dolphins_without_plugin())
             },
-            move |(verdict, old_dolphins)| {
+            move |(verdict, old_dolphins, plain_dolphins)| {
                 let inner = &page.0;
                 inner.checking.set(false);
                 inner.checked.set(Some(std::time::Instant::now()));
                 let new = Some(verdict);
-                if *inner.verdict.borrow() != new || inner.old_dolphins.get() != old_dolphins {
+                if *inner.verdict.borrow() != new || inner.old_dolphins.get() != old_dolphins || inner.plain_dolphins.get() != plain_dolphins {
                     *inner.verdict.borrow_mut() = new;
                     inner.old_dolphins.set(old_dolphins);
+                    inner.plain_dolphins.set(plain_dolphins);
                     request_refresh();
                 }
             },

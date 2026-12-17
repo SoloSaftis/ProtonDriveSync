@@ -35,7 +35,13 @@ plugin_dir="${QT6_PLUGINS:-/usr/lib/qt6/plugins}/kf6/overlayicon"
 # where it goes now: for this user, found through QT_PLUGIN_PATH
 user_plugins="$HOME/.local/lib/qt6/plugins"
 user_plugin="$user_plugins/kf6/overlayicon/protondrivesync.so"
-plasma_env="$config/plasma-workspace/env/proton-drive-sync.sh"
+# (read at login in the order of the names: last, so that it adds to what others set)
+plasma_env="$config/plasma-workspace/env/zz-proton-drive-sync.sh"
+plasma_env_old="$config/plasma-workspace/env/proton-drive-sync.sh"
+# other add-ons' files that start Dolphin with QT_PLUGIN_PATH set to their
+# own folder only, to which this folder was added (undone by --uninstall)
+added_list="$share/proton-drive-sync/plugin-path-added"
+overrides_backup="$share/proton-drive-sync/overrides-backup"
 
 mode=install
 case "${1:-}" in
@@ -49,6 +55,50 @@ esac
 
 run() {
     if [ "$mode" = dry ]; then echo "  would run: $*"; else "$@"; fi
+}
+
+# Files that start Dolphin with QT_PLUGIN_PATH set (by another Dolphin
+# add-on): a launcher in the applications folder, or a setting of the
+# plasma-dolphin service. One path a line.
+dolphin_overrides() {
+    for f in "$share"/applications/*.desktop; do
+        [ -f "$f" ] && grep -qE '^Exec=.*QT_PLUGIN_PATH=.*dolphin' "$f" && echo "$f"
+    done
+    for f in "$units/plasma-dolphin.service" "$units"/plasma-dolphin.service.d/*.conf; do
+        [ -f "$f" ] && grep -qE '^Environment=.*QT_PLUGIN_PATH=' "$f" && echo "$f"
+    done
+    return 0
+}
+
+# Adds this app's plugin folder to the QT_PLUGIN_PATH that file $1 sets,
+# keeping a copy of the file first. False if it is in there already.
+add_plugin_path() {
+    if grep -qE "QT_PLUGIN_PATH=[^ \"]*$user_plugins" "$1"; then
+        return 1
+    fi
+    if [ "$mode" = dry ]; then
+        echo "  would add $user_plugins to the QT_PLUGIN_PATH in $1"
+        return 0
+    fi
+    mkdir -p "$overrides_backup"
+    cp -p "$1" "$overrides_backup/$(basename "$1").$(date +%Y%m%d-%H%M%S)"
+    case "$1" in
+        *.desktop) sed -i "/^Exec=/s#QT_PLUGIN_PATH=\([^ \"]*\)#QT_PLUGIN_PATH=\1:$user_plugins#g" "$1" ;;
+        *) sed -i "/^Environment=/s#QT_PLUGIN_PATH=\([^ \"]*\)#QT_PLUGIN_PATH=\1:$user_plugins#g" "$1" ;;
+    esac
+    mkdir -p "$(dirname "$added_list")"
+    grep -qxF "$1" "$added_list" 2>/dev/null || echo "$1" >> "$added_list"
+}
+
+# Takes this app's plugin folder out of the files it was added to.
+remove_plugin_path() {
+    [ -f "$added_list" ] || return 0
+    while IFS= read -r f; do
+        [ -f "$f" ] && sed -i "s#:$user_plugins##g" "$f"
+    done < "$added_list"
+    rm -f "$added_list"
+    command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1
+    return 0
 }
 
 # A run in progress holds a lock on $state/lock; replacing the program under
@@ -104,8 +154,9 @@ if [ "$mode" = uninstall ]; then
     rm -f "$units/proton-drive-sync.service" "$units/proton-drive-sync.timer" "$bin/proton-drive-sync" \
         "$share"/icons/hicolor/scalable/emblems/emblem-protonsync-*.svg
     rm -rf "$share/proton-drive-sync/icons"
-    rm -f "$user_plugin" "$plasma_env"
+    rm -f "$user_plugin" "$plasma_env" "$plasma_env_old"
     rmdir -p "$(dirname "$user_plugin")" 2>/dev/null || true
+    remove_plugin_path
     systemctl --user daemon-reload 2>/dev/null || true
     echo "Done. Your synced folders, your settings ($config/proton-drive-sync)"
     echo "and your Proton login were left as they are."
@@ -241,6 +292,7 @@ if [ "$with_plugin" = yes ]; then
         echo "  would write: $plasma_env"
     else
         mkdir -p "$(dirname "$plasma_env")"
+        rm -f "$plasma_env_old"
         cat > "$plasma_env" <<'ENV'
 # Written by the Proton Drive Sync installer, removed by its --uninstall.
 # Lets Dolphin find the sync emblem plugin in ~/.local/lib/qt6/plugins.
@@ -249,6 +301,23 @@ case ":${QT_PLUGIN_PATH:-}:" in
     *) export QT_PLUGIN_PATH="$HOME/.local/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}" ;;
 esac
 ENV
+    fi
+    # Another Dolphin add-on may start Dolphin with QT_PLUGIN_PATH set to its
+    # own folder only, which would hide this plugin: this folder is added.
+    overrides_changed=""
+    # (read line by line in this shell: a name may have spaces)
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if add_plugin_path "$f"; then
+            overrides_changed="$overrides_changed
+    $f"
+        fi
+    done <<EOF
+$(dolphin_overrides)
+EOF
+    if [ -n "$overrides_changed" ] && [ "$mode" != dry ]; then
+        systemctl --user daemon-reload 2>/dev/null || true
+        if command -v kbuildsycoca6 >/dev/null 2>&1; then kbuildsycoca6 >/dev/null 2>&1 || true; fi
     fi
 fi
 run gtk4-update-icon-cache -q -t -f "$share/icons/hicolor" 2>/dev/null || true
@@ -288,6 +357,16 @@ elif [ ! -x "$helper" ]; then
     echo "Note: changes on Proton Drive are found by the regular sync. To have them synced at once, build the"
     echo "  events helper (helper/build.sh, see \"Changes at once\" in README.md) and run this again."
     [ ! -f "$top/PREBUILT" ] || echo "  (The helper is not in the download: it is built from Proton's source on your computer.)"
+fi
+if [ -n "${overrides_changed:-}" ]; then
+    echo
+    if [ "$mode" = dry ]; then
+        echo "Another Dolphin add-on sets Dolphin's plugin folder; the sync plugin's folder would be added in:$overrides_changed"
+    else
+        echo "Another Dolphin add-on sets Dolphin's plugin folder; the sync plugin's folder was added in:$overrides_changed"
+        echo "  (copies of these files as they were: $overrides_backup; --uninstall takes it out again)"
+        echo "  Close all Dolphin windows and open Dolphin again."
+    fi
 fi
 if [ "$with_plugin" = yes ] && [ "$plugin_changed" = yes ] && [ "$mode" = dry ]; then
     echo

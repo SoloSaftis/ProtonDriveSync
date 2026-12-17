@@ -43,17 +43,49 @@ fn maps_replaced_plugin(maps: &str) -> bool {
     })
 }
 
-/// How many Dolphin windows (processes) still use an older copy of the
-/// emblem plugin. They keep showing its older emblems until Dolphin is
-/// closed and opened again (a plugin is loaded once per process).
-pub fn dolphins_with_old_plugin() -> usize {
-    let Ok(entries) = fs::read_dir("/proc") else { return 0 };
+/// Whether a process's memory map shows that it loaded Dolphin's emblem
+/// plugins (any of them: Dolphin brings its own) but not this one: Dolphin
+/// was started with a plugin folder that leaves this one out.
+fn maps_lack_plugin(maps: &str) -> bool {
+    let mut overlay = false;
+    for line in maps.lines() {
+        let Some((_, path)) = line.split_once('/') else { continue };
+        let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+        if path.ends_with(&format!("/{PLUGIN_FILE}")) {
+            return false;
+        }
+        overlay |= path.contains("/kf6/overlayicon/");
+    }
+    overlay
+}
+
+/// The memory maps of the running Dolphin windows (processes).
+fn dolphin_maps() -> Vec<String> {
+    let Ok(entries) = fs::read_dir("/proc") else { return Vec::new() };
     entries
         .flatten()
         .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
         .filter(|e| fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == "dolphin"))
-        .filter(|e| fs::read_to_string(e.path().join("maps")).is_ok_and(|m| maps_replaced_plugin(&m)))
-        .count()
+        .filter_map(|e| fs::read_to_string(e.path().join("maps")).ok())
+        .collect()
+}
+
+/// How many Dolphin windows (processes) still use an older copy of the
+/// emblem plugin. They keep showing its older emblems until Dolphin is
+/// closed and opened again (a plugin is loaded once per process).
+pub fn dolphins_with_old_plugin() -> usize {
+    dolphin_maps().iter().filter(|m| maps_replaced_plugin(m)).count()
+}
+
+/// How many Dolphin windows (processes) show no sync emblems although the
+/// plugin is installed: Dolphin did not look in its folder (another add-on
+/// started it with `QT_PLUGIN_PATH` set to its own folder only, or the
+/// session started before the install).
+pub fn dolphins_without_plugin() -> usize {
+    if !plugin_installed() {
+        return 0;
+    }
+    dolphin_maps().iter().filter(|m| maps_lack_plugin(m)).count()
 }
 
 pub fn status_icon(state: State) -> PathBuf {
@@ -222,6 +254,21 @@ mod tests {
         assert!(!maps_replaced_plugin(""));
         // a test process is no Dolphin
         let _ = dolphins_with_old_plugin();
+    }
+
+    #[test]
+    fn dolphin_without_this_plugin_is_found() {
+        let iso = "7f1a2c000000-7f1a2c010000 r--p 00000000 00:1f 11   /usr/lib/qt6/plugins/kf6/overlayicon/mountedisooverlay.so\n";
+        let ours = "7f1a2d000000-7f1a2d010000 r--p 00000000 00:1f 12   /home/me/.local/lib/qt6/plugins/kf6/overlayicon/protondrivesync.so\n";
+        let old = "7f1a2d000000-7f1a2d010000 r--p 00000000 00:1f 12   /usr/lib/qt6/plugins/kf6/overlayicon/protondrivesync.so (deleted)\n";
+        let lib = "7f1a2e000000-7f1a2e001000 r--p 00000000 00:1f 13   /usr/lib/libKF6KIOCore.so.6\n";
+        assert!(maps_lack_plugin(&format!("{lib}{iso}")));
+        assert!(!maps_lack_plugin(&format!("{lib}{iso}{ours}")));
+        assert!(!maps_lack_plugin(&format!("{iso}{old}")));
+        // not yet loaded any emblem plugin (a Dolphin started in the background): not known
+        assert!(!maps_lack_plugin(lib));
+        assert!(!maps_lack_plugin(""));
+        let _ = dolphins_without_plugin();
     }
 
     #[test]
