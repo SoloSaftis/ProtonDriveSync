@@ -41,6 +41,7 @@ pub fn service_unit(exe: &Path) -> String {
          ExecStart={exe} sync\n\
          ExecStopPost={exe} mark-result\n\
          SuccessExitStatus={stopped}\n\
+         KillMode=mixed\n\
          Nice=10\n\
          IOSchedulingClass=idle\n"
     )
@@ -224,6 +225,8 @@ mod tests {
         assert!(service.contains("\nExecStart=/home/me/.local/bin/proton-drive-sync sync\n"));
         assert!(service.contains("\nExecStopPost=/home/me/.local/bin/proton-drive-sync mark-result\n"));
         assert!(service.contains("\nSuccessExitStatus=3\n"));
+        // stopping signals the sync alone, which stops the Proton CLI it started itself
+        assert!(service.contains("\nKillMode=mixed\n"));
         assert!(service.contains("Type=oneshot") && service.ends_with("IOSchedulingClass=idle\n"));
         assert!(!service.contains("[Install]"), "the service is started by the timer only");
         let timer = timer_unit(45);

@@ -9,7 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -751,6 +751,12 @@ impl Cli {
         if out.status.success() {
             return Ok(stdout);
         }
+        // Ended by a stop signal: syncing is being stopped (Pause, Quit, the
+        // service stopped or the session ending), which may reach the CLI a
+        // moment before this run sees its own signal. Not a failure of Drive.
+        if out.status.signal().is_some_and(|sig| sig == libc::SIGTERM || sig == libc::SIGINT) {
+            return Err(CliError::Cancelled);
+        }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let combined = [stdout, stderr].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         if is_auth_failure(&combined) {
@@ -1283,6 +1289,21 @@ mod tests {
         let path = dir.join("proton-drive");
         crate::util::write_executable(&path, &format!("#!/bin/sh\n{body}\n")).unwrap();
         Cli::new(path)
+    }
+
+    #[test]
+    fn a_command_ended_by_a_stop_signal_is_cancelled() {
+        let dir = crate::util::test_dir("cli-stopped");
+        for signal in ["TERM", "INT"] {
+            let cli = fake_cli(&dir, &format!("kill -{signal} $$; sleep 5"));
+            assert_eq!(cli.run_text(&["filesystem", "list"]), Err(CliError::Cancelled), "SIG{signal}");
+        }
+        // any other death is still a failure, with what it said
+        let cli = fake_cli(&dir, "kill -KILL $$");
+        assert!(matches!(cli.run_text(&["filesystem", "list"]), Err(CliError::Failed(text)) if text.contains("signal: 9")));
+        let cli = fake_cli(&dir, "echo 'server said no'; exit 2");
+        assert_eq!(cli.run_text(&["x"]), Err(CliError::Failed("server said no".into())));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
