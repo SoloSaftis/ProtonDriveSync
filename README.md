@@ -82,6 +82,11 @@ download, unpack, run the installer.
 
 December 2026:
 
+- **Files edited on Drive come down.** A file you edit on another computer
+  or on drive.proton.me now replaces the older copy here, which goes to the
+  trash of this computer. Edited on both sides, both are kept. Before, a
+  file that was already here was never updated from Drive. See
+  [Renames, moves and deletions](#renames-moves-and-deletions).
 - **AI agents can use the app (optional).** `proton-drive-sync mcp` offers
   every command to an AI agent such as Claude Code or Claude Desktop. Nothing
   uses it unless you set an agent up to start it. The version before it is
@@ -450,8 +455,12 @@ Each sync, for each synced folder:
 1. **Renames, moves and deletions** are carried over to the other side (in a
    folder that syncs both ways, once its first sync is complete; see
    [below](#renames-moves-and-deletions)).
-2. **Download** what is on Drive but not on this computer. A file that is on
-   both is never overwritten by the one on Drive.
+2. **Download** what is on Drive but not on this computer, and the newer
+   version of a file that was edited on Drive (in a folder that syncs both
+   ways, once its first sync is complete). The older copy here goes to the
+   trash of this computer; a file that was edited here as well is kept under
+   a name of its own. Otherwise a file that is on both is never overwritten
+   by the one on Drive.
 3. **Upload** what was created or changed on this computer since the last
    sync. A changed file becomes a new version on Drive; older versions stay
    in Drive's version history.
@@ -543,6 +552,8 @@ ways, the app remembers which file here is which item on Drive. From then on:
 | Rename or move a file or folder **on Drive** | Renames or moves it here. Nothing is downloaded again. |
 | Delete a file or folder **on Drive** (into its trash, or for good) | Moves the copy here to the trash of this computer, if it is still what Drive had. |
 | Restore it from **Drive's trash** | Downloads it again. |
+| Edit a file **on Drive** (another computer, drive.proton.me) | Downloads the new version. The older copy here goes to the trash of this computer. |
+| Edit a file **on Drive and on this computer** before a sync | Keeps both: Drive's version under the file's name, yours as "… (kept apart DATE)", which is uploaded too. Nothing is thrown away. |
 | Delete a file or folder **on this computer** | Moves it to **Drive's trash**, if Drive still has it as it was here. Nothing is downloaded again. |
 | Restore it from **Drive's trash** (the **Trash** page, or drive.proton.me) | Downloads it again. |
 

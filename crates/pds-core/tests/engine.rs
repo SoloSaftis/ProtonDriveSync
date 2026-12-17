@@ -180,7 +180,9 @@ fn later_runs_upload_local_changes_and_fetch_new_remote_files() {
     World::put(w.local("Docs/.~lock.a.odt#"), "never uploaded");
     std::os::unix::fs::symlink("/etc/hostname", w.local("Docs/link")).unwrap();
     World::put(w.remote("Docs/from-remote.txt"), "new on drive");
-    // changed on Drive only: not pulled over the existing local copy
+    // Changed on Drive only, before the sync that first remembers which item
+    // is which: which copy is the newer one is not known, and nothing is
+    // pulled over the copy here (see a_file_edited_on_drive_is_fetched_… for later).
     World::put(w.remote("Docs/keep.txt"), "remote keep v2");
 
     let outcome = w.run_one();
@@ -193,7 +195,7 @@ fn later_runs_upload_local_changes_and_fetch_new_remote_files() {
     assert!(!w.remote("Docs/.~lock.a.odt#").exists());
     assert!(!w.remote("Docs/link").exists());
     assert_eq!(World::read(w.local("Docs/from-remote.txt")), "new on drive");
-    assert_eq!(World::read(w.local("Docs/keep.txt")), "remote keep", "existing local files are never overwritten");
+    assert_eq!(World::read(w.local("Docs/keep.txt")), "remote keep", "existing local files are not overwritten when it is not known which is newer");
     assert!(outcome.uploaded >= 3);
     assert!(!w.state().join("staging").exists());
 
@@ -3210,4 +3212,93 @@ fn a_helper_that_cannot_answer_changes_nothing() {
     // a file that names no helper is not a setting for one
     w.config.events_path = w.root.join("no-such-program").display().to_string();
     quiet_run(&w);
+}
+
+/// The files of the test trash whose name starts with `stem`, with what they hold.
+fn in_trash(w: &World, stem: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(w.root.join("trash/files")) else { return Vec::new() };
+    entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(stem)).map(|e| fs::read_to_string(e.path()).unwrap()).collect()
+}
+
+#[test]
+fn a_file_edited_on_drive_is_fetched_and_the_older_copy_goes_to_the_trash() {
+    let w = World::new("newer-on-drive");
+    World::put(w.remote("Notes/todo.txt"), "first");
+    World::put(w.remote("Notes/other.txt"), "other");
+    // (the second sync remembers which item is which)
+    for _ in 0..2 {
+        let o = w.run_one();
+        assert!(o.ok, "{}", w.log_text());
+    }
+    assert_eq!(World::read(w.local("Notes/todo.txt")), "first");
+    World::tick();
+
+    World::put(w.remote("Notes/todo.txt"), "second, longer, edited on another computer");
+    let o = w.run_one();
+    assert!(o.ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Notes/todo.txt")), "second, longer, edited on another computer", "{}", w.log_text());
+    assert_eq!(in_trash(&w, "todo"), vec!["first".to_string()], "the older copy is in the trash, not gone");
+    assert_eq!(World::read(w.remote("Notes/todo.txt")), "second, longer, edited on another computer", "nothing is sent back");
+    assert!(w.log_text().contains("Drive has a newer version of Notes/todo.txt"), "{}", w.log_text());
+
+    // an edit of the same size is found too: by Drive's version, not the size
+    World::tick();
+    World::put(w.remote("Notes/todo.txt"), "THIRD, longer, edited on another computer");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Notes/todo.txt")), "THIRD, longer, edited on another computer");
+
+    // and then nothing is left to do
+    World::tick();
+    let o = w.run_one();
+    assert!(o.ok && o.downloaded == 0 && o.uploaded == 0, "{o:?}\n{}", w.log_text());
+    assert_eq!(World::read(w.local("Notes/other.txt")), "other");
+}
+
+#[test]
+fn a_file_changed_on_both_sides_keeps_both() {
+    let w = World::new("newer-both-sides");
+    World::put(w.remote("Notes/plan.txt"), "first");
+    for _ in 0..2 {
+        let o = w.run_one();
+        assert!(o.ok, "{}", w.log_text());
+    }
+    World::tick();
+
+    World::put(w.remote("Notes/plan.txt"), "edited on Drive");
+    World::put(w.local("Notes/plan.txt"), "edited here");
+    let o = w.run_one();
+    assert!(o.ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Notes/plan.txt")), "edited on Drive");
+    assert_eq!(World::read(w.remote("Notes/plan.txt")), "edited on Drive", "Drive's edit is not overwritten");
+    let kept: Vec<_> = fs::read_dir(w.local("Notes")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("kept apart")).collect();
+    assert_eq!(kept.len(), 1, "{kept:?}\n{}", w.log_text());
+    assert_eq!(World::read(w.local(&format!("Notes/{}", kept[0]))), "edited here");
+    // (sent to Drive in the same sync or the next)
+    if !w.remote(&format!("Notes/{}", kept[0])).exists() {
+        assert!(w.run_one().ok, "{}", w.log_text());
+    }
+    assert_eq!(World::read(w.remote(&format!("Notes/{}", kept[0]))), "edited here");
+    assert!(in_trash(&w, "plan").is_empty(), "nothing is thrown away");
+}
+
+#[test]
+fn a_file_sent_from_here_and_then_edited_on_drive_is_fetched() {
+    let w = World::new("newer-after-upload");
+    World::put(w.remote("Notes/seed.txt"), "seed");
+    for _ in 0..2 {
+        let o = w.run_one();
+        assert!(o.ok, "{}", w.log_text());
+    }
+    World::tick();
+    World::put(w.local("Notes/mine.txt"), "written here");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(World::read(w.remote("Notes/mine.txt")), "written here");
+    // a sync learns which version of Drive's it is
+    World::tick();
+    assert!(w.run_one().ok, "{}", w.log_text());
+    World::tick();
+
+    World::put(w.remote("Notes/mine.txt"), "then edited on Drive");
+    assert!(w.run_one().ok, "{}", w.log_text());
+    assert_eq!(World::read(w.local("Notes/mine.txt")), "then edited on Drive");
 }

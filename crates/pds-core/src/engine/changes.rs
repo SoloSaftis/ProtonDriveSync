@@ -406,7 +406,7 @@ enum Step {
     Mkdir { uid: String },
 }
 
-/// A file to fetch: new on Drive, or gone from the local folder.
+/// A file to fetch: new on Drive, newer on Drive, or gone from the local folder.
 #[derive(Debug, Clone)]
 struct Fetch {
     uid: String,
@@ -416,11 +416,14 @@ struct Fetch {
     size: Option<u64>,
     sha1: Option<String>,
     rev: u64,
+    /// Drive has a newer version of the file that is here: what is here
+    /// makes way (see [`PairRun::make_way_for_newer`]).
+    newer: bool,
 }
 
 impl Fetch {
     fn of(child: &Remote, parent: &str, name: &str) -> Fetch {
-        Fetch { uid: child.uid.clone(), parent: parent.to_string(), name: name.to_string(), size: child.size, sha1: child.sha1.clone(), rev: child.rev }
+        Fetch { uid: child.uid.clone(), parent: parent.to_string(), name: name.to_string(), size: child.size, sha1: child.sha1.clone(), rev: child.rev, newer: false }
     }
 }
 
@@ -1897,7 +1900,11 @@ impl PairRun<'_> {
         if scan.unknown(&current) || self.changes.waiting_here.iter().any(|old| links::at_or_below(&current, old)) {
             return;
         }
-        if scan.entries.get(&current).is_some_and(|local| local.dir == child.dir) {
+        if let Some(local) = scan.entries.get(&current).filter(|local| local.dir == child.dir) {
+            // (a file that is moved on Drive is looked at again in its new place)
+            if !child.dir && current == place {
+                self.newer_on_drive(links, &current, local, child, &look.uid, name, plan);
+            }
             return;
         }
         // Gone from the local folder. Deleted here, with Drive still having
@@ -1912,6 +1919,59 @@ impl PairRun<'_> {
             }
         } else {
             plan.fetch.push(Fetch::of(child, &look.uid, name));
+        }
+    }
+
+    /// The file `place` is here and on Drive, remembered as one and the same.
+    /// If Drive has another version than the one that was here when they
+    /// were last in step (it was edited on Drive), that version is fetched.
+    #[allow(clippy::too_many_arguments)]
+    fn newer_on_drive(&mut self, links: &mut Links, place: &str, local: &Local, child: &Remote, parent: &str, name: &str, plan: &mut Plan) {
+        let Some(node) = links.get(place) else { return };
+        // (not in step yet: it waits to be sent, and goes up as Drive's newest version)
+        if node.dir || !child.file || node.uid != child.uid || node.changed == 0 || child.rev == 0 {
+            return;
+        }
+        if node.rev == 0 {
+            // Sent from here, and Drive's version of it not known by its id
+            // yet: it is learned once Drive's version is the one here.
+            if node.same_content(local) && self.same_as(place, local, child) == Some(true) {
+                if let Some(node) = links.get_mut(place) {
+                    node.rev = child.rev;
+                }
+            }
+            return;
+        }
+        if node.rev != child.rev {
+            plan.fetch.push(Fetch { newer: true, ..Fetch::of(child, parent, name) });
+        }
+    }
+
+    /// Makes way for Drive's newer version of the file `rel`. Unchanged
+    /// here since it was in step, the copy here is an older version of
+    /// Drive's (which Drive keeps in its version history): it goes to the
+    /// trash. Changed here as well, both are kept: what is here gets a name
+    /// of its own and is sent to Drive too. False if neither could be done.
+    fn make_way_for_newer(&mut self, links: &mut Links, rel: &str) -> bool {
+        let abs = self.local_of(rel);
+        let unchanged = match (links.get(rel), Local::at(&abs)) {
+            (Some(node), Some(here)) => node.same_content(&here),
+            _ => false,
+        };
+        if !unchanged {
+            return self
+                .rename_apart_saying(links, rel, |new| format!("{rel} changed here and on Drive: Drive's version is fetched, and what was here is now {new}, and is sent to Drive too"))
+                .is_some();
+        }
+        match trash::put_into(&abs, self.engine.trash_home.as_deref()) {
+            Ok(_) => {
+                self.note("updated", format!("Drive has a newer version of {rel}: it is fetched, and the older copy here is in the trash"));
+                true
+            }
+            Err(err) => {
+                self.error(format!("could not move {rel} to the trash: {err}"));
+                false
+            }
         }
     }
 
@@ -2684,6 +2744,11 @@ impl PairRun<'_> {
     /// As [`Self::set_apart`], for something that took the place of a
     /// remembered item of another kind (which stays remembered).
     fn rename_apart(&mut self, links: &mut Links, rel: &str) -> Option<String> {
+        self.rename_apart_saying(links, rel, |new| format!("Drive has another item under the name {rel}: what was here is now {new}, and is sent to Drive too"))
+    }
+
+    /// As [`Self::rename_apart`], with what the log says about it.
+    fn rename_apart_saying(&mut self, links: &mut Links, rel: &str, said: impl FnOnce(&str) -> String) -> Option<String> {
         let abs = self.local_of(rel);
         let dir = fs::symlink_metadata(&abs).ok()?.is_dir();
         let new = self.free_name(links, rel, dir)?;
@@ -2701,7 +2766,7 @@ impl PairRun<'_> {
                 links.resend.insert(file);
             }
         }
-        self.note("set apart", format!("Drive has another item under the name {rel}: what was here is now {new}, and is sent to Drive too"));
+        self.note("set apart", said(&new));
         Some(new)
     }
 
@@ -2885,10 +2950,12 @@ impl PairRun<'_> {
             if let Ok(md) = fs::symlink_metadata(self.local_of(&to)) {
                 // something is in its place
                 let own = links.path_of(&item.uid) == Some(to.as_str());
-                if own && md.is_file() {
+                if own && md.is_file() && !item.newer {
                     continue; // (it is here after all)
                 }
-                let free = if own {
+                let free = if own && md.is_file() {
+                    self.make_way_for_newer(links, &to)
+                } else if own {
                     self.rename_apart(links, &to).is_some()
                 } else if links.get(&to).is_some() {
                     false // another remembered item that did not go: not in this run
@@ -2912,7 +2979,7 @@ impl PairRun<'_> {
         util::touch(&marker).map_err(|e| CliError::Io(format!("cannot write {}: {e}", marker.display())))?;
         let _ = fs::remove_file(self.state.join("last-download.log"));
         let count: usize = by_dir.values().map(Vec::len).sum();
-        self.log(&format!("download: {count} file(s) that are new on Drive, or gone here -> {}", self.local.display()));
+        self.log(&format!("download: {count} file(s) that are new or newer on Drive, or gone here -> {}", self.local.display()));
 
         // heartbeat: keeps the marker's date close to "now" while downloading
         let (stop, stopped) = mpsc::channel::<()>();
