@@ -2,11 +2,12 @@
 
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use pds_core::{engine, paths};
+use pds_core::{engine, events, paths};
 
 use adw::prelude::*;
 
@@ -125,4 +126,40 @@ pub fn restart(app: &adw::Application) {
     if command.spawn().is_ok() {
         app.quit();
     }
+}
+
+/// Signs the events helper in: it opens the browser itself and waits, up to
+/// ten minutes. Then a sync starts, unless syncing is paused (it notes where
+/// Drive's change stream is). `done` is told whether it was signed in.
+pub fn sign_in_events(ctx: &Rc<Ctx>, done: impl FnOnce(bool) + 'static) {
+    let Some(helper) = events::Helper::find(&ctx.config.borrow().events_path) else {
+        ctx.toast("No events helper is set. Turn it on in Settings.");
+        return done(false);
+    };
+    let ctx = ctx.clone();
+    crate::common::run_bg(
+        move || {
+            Command::new(helper.program())
+                .args(["auth", "login"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        },
+        move |signed_in| {
+            if !signed_in {
+                ctx.toast("The events helper was not signed in.");
+            } else {
+                events::note_signed_out(&paths::state_dir(), false);
+                if !ctx.config.borrow().paused {
+                    if let Err(e) = sync_now() {
+                        ctx.toast(&e);
+                    }
+                }
+            }
+            crate::sync_page::request_refresh();
+            done(signed_in);
+        },
+    );
 }

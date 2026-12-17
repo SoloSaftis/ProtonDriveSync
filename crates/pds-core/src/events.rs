@@ -36,6 +36,27 @@ pub const PROGRAM: &str = "proton-drive-events";
 /// In the state folder: the next sync was started because something
 /// changed, and looks only where it changed (see [`crate::engine::run`]).
 pub const QUICK_FILE: &str = "quick-run";
+/// In the base state directory while the events helper is found not to be
+/// signed in (by the watcher or a sync); gone once it answers again. The
+/// window and the tray show it, as nothing else would: every sync then
+/// looks through far more Drive folders.
+pub const SIGNED_OUT_FILE: &str = "events-signed-out";
+
+/// Notes whether the events helper was just found signed out.
+pub fn note_signed_out(state_dir: &Path, signed_out: bool) {
+    let path = state_dir.join(SIGNED_OUT_FILE);
+    if !signed_out {
+        let _ = fs::remove_file(&path);
+    } else if !path.exists() {
+        let _ = fs::create_dir_all(state_dir);
+        let _ = util::touch(&path);
+    }
+}
+
+/// Whether the events helper was last found signed out.
+pub fn signed_out(state_dir: &Path) -> bool {
+    state_dir.join(SIGNED_OUT_FILE).exists()
+}
 
 /// A place in the change stream of one tree on Drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +229,21 @@ impl Helper {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn signed_out_is_noted_until_the_helper_answers() {
+        let dir = crate::util::test_dir("events-signed-out");
+        let state = dir.join("state");
+        assert!(!signed_out(&state));
+        note_signed_out(&state, true);
+        note_signed_out(&state, true);
+        assert!(signed_out(&state));
+        note_signed_out(&state, false);
+        assert!(!signed_out(&state));
+        note_signed_out(&state, false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
     use crate::links::Node;
 

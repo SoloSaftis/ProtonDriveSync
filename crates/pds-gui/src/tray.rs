@@ -16,6 +16,7 @@ enum Msg {
     SyncNow,
     Stop,
     Start,
+    SignInEvents,
     Quit,
 }
 
@@ -28,6 +29,8 @@ struct PdsTray {
     storage: String,
     paused: bool,
     running: bool,
+    /// The events helper was last found signed out.
+    events_signed_out: bool,
     /// The pictures of each state (see icons::tray_pixmaps).
     pixmaps: Vec<(&'static str, Vec<ksni::Icon>)>,
     tx: async_channel::Sender<Msg>,
@@ -91,7 +94,13 @@ impl ksni::Tray for PdsTray {
         if !self.detail.is_empty() {
             menu.push(info(&self.detail));
         }
+        if self.events_signed_out {
+            menu.push(info("The events helper is signed out: syncs take longer"));
+        }
         menu.push(ksni::MenuItem::Separator);
+        if self.events_signed_out {
+            menu.push(item("Sign in the events helper…", "dialog-password", || Msg::SignInEvents));
+        }
         menu.push(item("Open Proton Drive Sync", "window-new", || Msg::Show));
         menu.push(item("Open the synced folder", "folder-open", || Msg::OpenFolder));
         if self.paused {
@@ -126,8 +135,9 @@ impl TrayHandle {
         self.handle.update(move |tray| tray.storage = text);
     }
 
-    pub fn update(&self, state: &str, headline: &str, detail: &str, paused: bool, running: bool) {
+    pub fn update(&self, state: &str, headline: &str, detail: &str, paused: bool, running: bool, events_signed_out: bool) {
         self.handle.update(|tray| {
+            tray.events_signed_out = events_signed_out;
             tray.state = state.to_string();
             tray.headline = headline.to_string();
             tray.detail = detail.to_string();
@@ -147,6 +157,7 @@ pub fn start(ctx: &Rc<Ctx>, window: &gtk::ApplicationWindow, app: &adw::Applicat
         storage: String::new(),
         paused: false,
         running: false,
+        events_signed_out: false,
         pixmaps: icons::tray_pixmaps(),
         tx,
     };
@@ -176,6 +187,7 @@ pub fn start(ctx: &Rc<Ctx>, window: &gtk::ApplicationWindow, app: &adw::Applicat
                         Err(e) => ctx.toast(&e),
                     }
                 }
+                Msg::SignInEvents => actions::sign_in_events(&ctx, |_| {}),
                 Msg::Quit => actions::quit(&ctx, &app),
             }
             sync_page::request_refresh();

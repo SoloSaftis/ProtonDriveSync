@@ -207,33 +207,10 @@ pub fn page(ctx: &Rc<Ctx>) -> adw::PreferencesPage {
                 read_drive();
             }
             DriveChanges::SignedOut => {
-                let Some(helper) = events::Helper::find(&ctx.config.borrow().events_path) else { return };
                 button.set_sensitive(false);
                 drive_row.set_subtitle("Sign in in your browser. The events helper is a third-party program, not officially supported by Proton.");
-                let (ctx, read_drive) = (ctx.clone(), read_drive.clone());
-                run_bg(
-                    move || {
-                        // (the helper opens the browser itself and waits, up to ten minutes)
-                        std::process::Command::new(helper.program())
-                            .args(["auth", "login"])
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .is_ok_and(|status| status.success())
-                    },
-                    move |signed_in| {
-                        read_drive();
-                        if !signed_in {
-                            ctx.toast("The events helper was not signed in.");
-                        } else if !ctx.config.borrow().paused {
-                            // the next sync notes where Drive's change stream is
-                            if let Err(e) = actions::sync_now() {
-                                ctx.toast(&e);
-                            }
-                        }
-                    },
-                );
+                let read_drive = read_drive.clone();
+                actions::sign_in_events(&ctx, move |_| read_drive());
             }
         });
     }

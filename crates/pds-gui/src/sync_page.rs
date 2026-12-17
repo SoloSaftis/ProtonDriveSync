@@ -12,7 +12,7 @@ use pds_core::engine::{self, Progress};
 use pds_core::history::{self, Entry};
 use pds_core::status::{self, RunFacts, State};
 use pds_core::verdict::Verdict;
-use pds_core::{paths, recent, util};
+use pds_core::{events, paths, recent, util};
 
 use crate::common::{self, Ctx};
 use crate::tray::TrayHandle;
@@ -29,6 +29,10 @@ pub const PAUSED_TEXT: &str = "Syncing is paused. Click Resume sync to sync agai
 /// Shown while Dolphin windows opened before an update of the emblem plugin are open.
 pub const DOLPHIN_NOTICE: &str = "Dolphin windows that were open while Proton Drive was updated still use the \
      older emblems, so their green marks can be wrong. Close every Dolphin window and open Dolphin again.";
+
+/// Shown while the events helper is found signed out.
+pub const EVENTS_NOTICE: &str = "Proton Drive does not tell this computer what changed, so every sync \
+     looks through many more Drive folders and takes longer. Sign the events helper in again to fix it.";
 
 /// Files listed on the Activity page (the newest of `recent.json`).
 const RECENT_SHOWN: usize = 200;
@@ -70,6 +74,8 @@ struct Snapshot {
     progress: Option<Progress>,
     /// Drive was asked what changed and has not answered for a while.
     slow_answer: bool,
+    /// The events helper is used and was last found signed out.
+    events_signed_out: bool,
     pairs: Vec<PairView>,
     history: Vec<Entry>,
     /// When `recent.json` last changed.
@@ -99,6 +105,7 @@ impl Snapshot {
             paused: config.paused,
             progress,
             slow_answer,
+            events_signed_out: !config.events_path.is_empty() && events::signed_out(&state_dir),
             pairs: config
                 .pairs
                 .iter()
@@ -399,6 +406,7 @@ struct Inner {
     held_notice: Rc<held::Notice>,
     gone_notice: Rc<held::Notice>,
     dolphin_notice: gtk::Box,
+    events_notice: gtk::Box,
     files: gtk::ListBox,
     files_stack: gtk::Stack,
     columns: Columns,
@@ -471,6 +479,24 @@ impl SyncPage {
                 .build(),
         );
 
+        let events_notice = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).visible(false).css_classes(["pd-notice"]).build();
+        events_notice.append(&gtk::Label::builder().label("The events helper is signed out").xalign(0.0).css_classes(["heading"]).build());
+        events_notice.append(&gtk::Label::builder().label(EVENTS_NOTICE).xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build());
+        let events_sign_in = gtk::Button::builder().label("Sign in…").halign(gtk::Align::End).css_classes(["suggested-action"]).build();
+        events_notice.append(&events_sign_in);
+        {
+            let ctx = ctx.clone();
+            events_sign_in.connect_clicked(move |button| {
+                button.set_sensitive(false);
+                button.set_label("Waiting for the browser…");
+                let button = button.clone();
+                actions::sign_in_events(&ctx, move |_| {
+                    button.set_sensitive(true);
+                    button.set_label("Sign in…");
+                });
+            });
+        }
+
         // --- Activity: the files
         let columns = Columns {
             folder: gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal),
@@ -513,6 +539,7 @@ impl SyncPage {
         activity.append(&held_notice.widget);
         activity.append(&gone_notice.widget);
         activity.append(&dolphin_notice);
+        activity.append(&events_notice);
         let table = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(true).build();
         table.append(&head);
         table.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -568,6 +595,7 @@ impl SyncPage {
             held_notice,
             gone_notice,
             dolphin_notice,
+            events_notice,
             files,
             files_stack,
             columns,
@@ -713,7 +741,7 @@ impl SyncPage {
         inner.pause.set_sensitive(!(snapshot.paused && snapshot.running));
         inner.sync_now.set_visible(!snapshot.paused && !snapshot.running);
         if let Some(tray) = inner.tray.borrow().as_ref() {
-            tray.update(state, &headline, &detail, snapshot.paused, snapshot.running);
+            tray.update(state, &headline, &detail, snapshot.paused, snapshot.running, snapshot.events_signed_out);
         }
         let errors: Vec<&String> = match snapshot.history.first() {
             Some(last) if !last.ok && !snapshot.running => last.errors.iter().take(5).collect(),
@@ -724,6 +752,7 @@ impl SyncPage {
         inner.held_notice.show(&snapshot.held);
         inner.gone_notice.show(&snapshot.held);
         inner.dolphin_notice.set_visible(snapshot.old_dolphins > 0);
+        inner.events_notice.set_visible(snapshot.events_signed_out);
 
         let old = inner.shown.borrow().clone();
         if redraw_times || old.as_ref().is_none_or(|o| o.recent_changed != snapshot.recent_changed) {

@@ -296,7 +296,7 @@ pub enum Ended {
 
 /// Keeps the helper's `events watch` running and passes on its changes,
 /// until `stop`.
-fn follow_drive(helper: &Helper, tx: &mpsc::Sender<Signal>, stop: &AtomicBool, child_pid: &AtomicI32, log: &(dyn Fn(&str) + Sync)) {
+fn follow_drive(helper: &Helper, state_dir: &Path, tx: &mpsc::Sender<Signal>, stop: &AtomicBool, child_pid: &AtomicI32, log: &(dyn Fn(&str) + Sync)) {
     let mut failures = 0usize;
     while !stop.load(Ordering::SeqCst) {
         let spawned: io::Result<Child> = Command::new(helper.program()).args(["events", "watch"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
@@ -332,10 +332,14 @@ fn follow_drive(helper: &Helper, tx: &mpsc::Sender<Signal>, stop: &AtomicBool, c
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                 match events::parse_line(&line) {
                     Line::Change => {
+                        if !caught_up {
+                            events::note_signed_out(state_dir, false);
+                        }
                         caught_up = true;
                         let _ = tx.send(Signal::Drive);
                     }
                     Line::Position if !caught_up => {
+                        events::note_signed_out(state_dir, false);
                         caught_up = true;
                         let _ = tx.send(Signal::Drive);
                     }
@@ -372,6 +376,7 @@ fn follow_drive(helper: &Helper, tx: &mpsc::Sender<Signal>, stop: &AtomicBool, c
         let wait = HELPER_RESTART[failures.min(HELPER_RESTART.len() - 1)];
         failures += 1;
         if crate::cli::is_auth_failure(&why) {
+            events::note_signed_out(state_dir, true);
             log(&format!("the events helper is not signed in: changes on Drive are found by the timer's syncs (asked again in {} s)", wait.as_secs()));
         } else {
             log(&format!("the events helper stopped ({}); started again in {} s", crate::util::truncate(why.trim(), 200), wait.as_secs()));
@@ -433,7 +438,7 @@ pub fn run(config: &Config, state_dir: &Path, start: &(dyn Fn() -> Result<(), St
             Some(helper) => {
                 log("following Drive's change stream");
                 let (drive_tx, pid, halt_ref) = (tx.clone(), &child_pid, &halt);
-                scope.spawn(move || follow_drive(helper, &drive_tx, halt_ref, pid, log));
+                scope.spawn(move || follow_drive(helper, state_dir, &drive_tx, halt_ref, pid, log));
             }
             None if config.watch => log("no events helper is set: changes on Drive are found by the timer's syncs"),
             None => {}

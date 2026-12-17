@@ -621,6 +621,7 @@ fn cmd_events(args: &[String]) -> Result<ExitCode, String> {
         Some("off") => {
             config.events_path.clear();
             config.save().map_err(|e| format!("could not save the settings: {e}"))?;
+            events::note_signed_out(&paths::state_dir(), false);
             println!("The events helper is no longer used: changes on Proton Drive are found by the timer's syncs. (It stays signed in; sign it out with: proton-drive-sync events sign-out, after turning it on again.)");
         }
         Some("sign-in") => {
@@ -630,6 +631,7 @@ fn cmd_events(args: &[String]) -> Result<ExitCode, String> {
             if !status.success() {
                 return Err("the events helper was not signed in".into());
             }
+            events::note_signed_out(&paths::state_dir(), false);
             if config.events_path.is_empty() {
                 println!("Use it with: proton-drive-sync events on");
             }

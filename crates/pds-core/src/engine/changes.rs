@@ -1480,8 +1480,12 @@ impl PairRun<'_> {
             return Err(CliError::Cancelled);
         }
         let batch = match batch {
-            Ok(batch) => batch,
+            Ok(batch) => {
+                events::note_signed_out(&engine.state_dir, false);
+                batch
+            }
             Err(CliError::NotLoggedIn) => {
+                events::note_signed_out(&engine.state_dir, true);
                 self.log("  the events helper is not signed in: what changed on Drive is found by looking at Drive, as without it");
                 return Ok(None);
             }
