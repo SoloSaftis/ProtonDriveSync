@@ -12,6 +12,8 @@ use pds_core::engine;
 use pds_core::links::{self, Decision, HeldItem};
 use pds_core::{events, history, paths, systemd, util, watch};
 
+mod mcp;
+
 const USAGE: &str = "\
 Usage: proton-drive-sync [COMMAND]
 
@@ -48,6 +50,10 @@ Commands:
                                program that only reads which items changed on Drive.
                                It is not Proton's program and has a login of its own.
   events sign-in | sign-out    Sign the events helper in (in your browser) or out.
+  mcp                          Serve these commands to an AI agent (Claude Code,
+                               Claude Desktop or another MCP client) over standard
+                               input and output. Nothing uses it unless such a client
+                               is set up to start it.
   watch                        Used by the background service: starts a sync as soon
                                as something changes here or on Proton Drive.
   autostart on | off | status  Show the tray icon (the window, hidden) at login.
@@ -685,6 +691,13 @@ fn cmd_autostart(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Serves the commands to an MCP client until it closes standard input.
+fn cmd_mcp() -> Result<ExitCode, String> {
+    let program = std::env::current_exe().map_err(|e| format!("could not find this program: {e}"))?;
+    mcp::Server::new(program).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|e| e.to_string())?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (command, rest) = match args.split_first() {
@@ -713,6 +726,7 @@ fn main() -> ExitCode {
         "timer" => cmd_timer(rest),
         "events" => cmd_events(rest),
         "watch" => cmd_watch(),
+        "mcp" => cmd_mcp(),
         "autostart" => cmd_autostart(rest),
         "version" | "--version" | "-V" => {
             println!("proton-drive-sync {}", pds_core::VERSION);

@@ -82,6 +82,10 @@ download, unpack, run the installer.
 
 December 2026:
 
+- **AI agents can use the app (optional).** `proton-drive-sync mcp` offers
+  every command to an AI agent such as Claude Code or Claude Desktop. Nothing
+  uses it unless you set an agent up to start it. The version before it is
+  tagged `last-without-ai`. See [AI agents (MCP)](#ai-agents-mcp).
 - **A download that needs no building.** The Releases page has the app
   ready-built with its installer: download, unpack, run `install.sh`. See
   [Install](#the-quick-way-the-download).
@@ -391,6 +395,52 @@ proton-drive-sync changes     # files that wait for your decision (then: changes
 proton-drive-sync pause       # pause syncing (resume: proton-drive-sync resume)
 proton-drive-sync events      # the events helper: is it set, signed in, used (then: events on, off, sign-in, sign-out)
 proton-drive-sync help        # everything else
+```
+
+## AI agents (MCP)
+
+`proton-drive-sync mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server. An AI agent such as Claude Code or Claude Desktop can then use the
+same commands as you do in a terminal: see the status, start a sync or a dry
+run, pause and resume, decide about files that wait for your decision, and
+turn the timer, the events helper and the tray at login on or off.
+
+It is part of the same program and the same download. Nothing starts it
+unless you add it to an agent, and it adds no network access of its own.
+
+**Set it up in Claude Code:**
+
+```sh
+claude mcp add --scope user proton-drive-sync -- proton-drive-sync mcp
+```
+
+**Other MCP clients** start the command `proton-drive-sync mcp` over stdio.
+For Claude Desktop, in `claude_desktop_config.json`:
+
+```json
+{ "mcpServers": { "proton-drive-sync": { "command": "/home/YOU/.local/bin/proton-drive-sync", "args": ["mcp"] } } }
+```
+
+**What the agent can and cannot do.**
+
+- Each tool runs one command and answers with what it printed. Tools that
+  change something say so, so your agent asks you before using them.
+  `changes_remove`, `timer_off` and `events_sign_out` are marked as
+  destructive.
+- `sync` starts the sync in the background and returns at once. With
+  `dry_run` it waits and returns what a sync would do, without changing
+  anything.
+- `events_sign_in` opens your browser. You sign in yourself: the agent never
+  sees your password.
+- The commands only the background services use (`watch`, `handover`,
+  `mark-result`) are not offered.
+
+**Without the AI part.** The tag `last-without-ai` marks the last version
+that has no MCP server. Build that one, or leave the server unused: it does
+nothing unless an agent starts it.
+
+```sh
+git checkout last-without-ai
 ```
 
 ## How syncing works
