@@ -289,7 +289,11 @@ elif [ ! -x "$helper" ]; then
     echo "  events helper (helper/build.sh, see \"Changes at once\" in README.md) and run this again."
     [ ! -f "$top/PREBUILT" ] || echo "  (The helper is not in the download: it is built from Proton's source on your computer.)"
 fi
-if [ "$with_plugin" = yes ] && [ "$plugin_changed" = yes ]; then
+if [ "$with_plugin" = yes ] && [ "$plugin_changed" = yes ] && [ "$mode" = dry ]; then
+    echo
+    echo "The sync emblems in Dolphin (the green checks) would be installed, without a password."
+    echo "  They would appear after you log out and in again."
+elif [ "$with_plugin" = yes ] && [ "$plugin_changed" = yes ]; then
     echo
     case ":${QT_PLUGIN_PATH:-}:" in
         *":$user_plugins:"*)
