@@ -792,6 +792,12 @@ update, close all Dolphin windows and open Dolphin again. If there are still
 none, check that `~/.local/lib/qt6/plugins/kf6/overlayicon/protondrivesync.so`
 and `~/.config/plasma-workspace/env/proton-drive-sync.sh` exist; the
 installer says when the plugin in the download does not fit your Qt.
+Another Dolphin add-on can also hide it: one that starts Dolphin with
+`QT_PLUGIN_PATH` set to its own folder only (in a Dolphin launcher in
+`~/.local/share/applications`, or a `plasma-dolphin.service` setting)
+replaces this app's folder instead of adding to it. Add
+`:$HOME/.local/lib/qt6/plugins` (with your home folder written out) to that
+value, then close all Dolphin windows and open Dolphin again.
 
 **Dolphin shows green, but the window says it is not synced yet.** During the
 first sync that is as it should be. Green means that what is in a folder on
