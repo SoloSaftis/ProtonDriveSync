@@ -82,6 +82,9 @@ download, unpack, run the installer.
 
 December 2026:
 
+- **The Dolphin emblems install themselves.** The green checks and the other
+  sync emblems in Dolphin no longer need a `sudo` command: the installer puts
+  the plugin in your own folder, and they appear after your next login.
 - **Files edited on Drive come down.** A file you edit on another computer
   or on drive.proton.me now replaces the older copy here, which goes to the
   trash of this computer. Edited on both sides, both are kept. Before, a
@@ -145,8 +148,7 @@ Arch, Manjaro, CachyOS, Fedora 41+, openSUSE Tumbleweed, Debian 13, Ubuntu
 Two steps: Proton's CLI, then the app. The app is **installed**, not just
 started: it goes into `~/.local` for your user, gets an entry in the
 application menu, syncs in the background and shows its tray icon at login.
-Nothing needs the administrator password, except the optional emblems in
-Dolphin.
+Nothing needs the administrator password, not even the emblems in Dolphin.
 
 ### 1. Install Proton's CLI
 
@@ -211,11 +213,10 @@ background sync and the tray icon at login, and opens the window. Go on with
   `sudo apt install libgtk-4-1 libadwaita-1-0` (Debian, Ubuntu). If your
   system's versions are older than the ones above, build from source on a
   newer system, or update.
-- **KDE Plasma only:** the emblems in Dolphin come from a small plugin that
-  has to go into a system folder. If the one in the download fits your
-  system, the installer ends by printing the one command for it, which asks
-  for your password. Run it, then close and reopen Dolphin. If it does not
-  fit (it needs a Qt as new as the one it was built with), the installer
+- **KDE Plasma only:** the emblems in Dolphin (the green checks) come from a
+  small plugin. If the one in the download fits your system, the installer
+  installs it for you, without a password, and they appear after you log out
+  and in again. If it does not fit (it needs a Qt as new as the one it was built with), the installer
   says so; everything else works, and building from source gives you the
   emblems.
 - **To check the download** before you unpack it, get the checksum file too
@@ -227,8 +228,7 @@ background sync and the tray icon at login, and opens the window. Go on with
   ```
 - To see what the installer would do without changing anything:
   `proton-drive-sync/install.sh --dry-run`.
-- When the installer is done (and, on KDE, the command for the plugin), you
-  can delete the folder and the downloaded file. To uninstall or update
+- When the installer is done, you can delete the folder and the downloaded file. To uninstall or update
   later, download it again (see [Update](#update) and
   [Uninstall](#uninstall)).
 
@@ -281,9 +281,10 @@ The installer builds the app, installs it in `~/.local`, turns on the
 background sync and the tray icon at login, and opens the window. If it
 finds something missing it tells you what, and changes nothing.
 
-**KDE Plasma only:** the emblems in Dolphin come from a small plugin that has
-to go into a system folder. The installer ends by printing the one command
-for it, which asks for your password. Run it, then close and reopen Dolphin.
+**KDE Plasma only:** the emblems in Dolphin come from a small plugin. The
+installer builds it and installs it for you, without a password, in
+`~/.local/lib/qt6/plugins`; a line in `~/.config/plasma-workspace/env` tells
+Dolphin to look there. The emblems appear after you log out and in again.
 
 To see what the installer would do without changing anything:
 `scripts/install.sh --dry-run`.
@@ -688,8 +689,9 @@ scripts/install.sh --uninstall      # in the download also: ./install.sh --unins
 
 This removes the app, the background sync, the watcher and the tray icon.
 Your files, your settings (`~/.config/proton-drive-sync`) and your Proton
-login are left as they are; it prints the command to remove the Dolphin
-plugin too. To sign out of Proton first, use **Sign out** in the account menu
+login are left as they are. The Dolphin plugin is removed too (if an older
+version put it in a system folder, it prints the command to remove that
+copy). To sign out of Proton first, use **Sign out** in the account menu
 at the bottom of the sidebar. The events helper, if you installed it, is
 signed out and removed: its session serves nothing else.
 
@@ -784,8 +786,12 @@ update of this app if the two do not work together.
 **The tray icon doesn't show on GNOME.** Install the AppIndicator extension
 (see above).
 
-**There are no emblems in Dolphin.** Run the `sudo install …` line the
-installer printed, then close all Dolphin windows and open Dolphin again.
+**There are no emblems in Dolphin.** Log out and in again once after
+installing: Dolphin finds the plugin from the next login on. After an
+update, close all Dolphin windows and open Dolphin again. If there are still
+none, check that `~/.local/lib/qt6/plugins/kf6/overlayicon/protondrivesync.so`
+and `~/.config/plasma-workspace/env/proton-drive-sync.sh` exist; the
+installer says when the plugin in the download does not fit your Qt.
 
 **Dolphin shows green, but the window says it is not synced yet.** During the
 first sync that is as it should be. Green means that what is in a folder on

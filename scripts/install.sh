@@ -12,8 +12,9 @@
 #   scripts/install.sh --restore    put back an older Python setup that this
 #                                   script replaced (only if it kept a backup)
 #
-# The Dolphin emblem plugin (KDE only) goes into a system folder; the one
-# command that needs your password is printed at the end.
+# The Dolphin emblem plugin (KDE only) is installed for you alone too, in
+# ~/.local/lib/qt6/plugins: no password is needed. Dolphin finds it there
+# from your next login on (a line in ~/.config/plasma-workspace/env tells it).
 #
 # The events helper (helper/, optional: it tells at once what changed on
 # Proton Drive) is installed with the rest if helper/build.sh has built it.
@@ -29,7 +30,12 @@ units="$config/systemd/user"
 app_id=io.github.solosaftis.ProtonDriveSync
 helper="$bin/proton-drive-events"
 . "$top/plugin/dolphin/qt-paths.sh"
+# where older versions asked to put the plugin (with sudo); still removed by --uninstall's advice
 plugin_dir="${QT6_PLUGINS:-/usr/lib/qt6/plugins}/kf6/overlayicon"
+# where it goes now: for this user, found through QT_PLUGIN_PATH
+user_plugins="$HOME/.local/lib/qt6/plugins"
+user_plugin="$user_plugins/kf6/overlayicon/protondrivesync.so"
+plasma_env="$config/plasma-workspace/env/proton-drive-sync.sh"
 
 mode=install
 case "${1:-}" in
@@ -98,13 +104,15 @@ if [ "$mode" = uninstall ]; then
     rm -f "$units/proton-drive-sync.service" "$units/proton-drive-sync.timer" "$bin/proton-drive-sync" \
         "$share"/icons/hicolor/scalable/emblems/emblem-protonsync-*.svg
     rm -rf "$share/proton-drive-sync/icons"
+    rm -f "$user_plugin" "$plasma_env"
+    rmdir -p "$(dirname "$user_plugin")" 2>/dev/null || true
     systemctl --user daemon-reload 2>/dev/null || true
     echo "Done. Your synced folders, your settings ($config/proton-drive-sync)"
     echo "and your Proton login were left as they are."
     [ -z "$helper_note" ] || echo "$helper_note"
     if [ -f "$plugin_dir/protondrivesync.so" ]; then
         echo
-        echo "To remove the Dolphin plugin too (needs your password):"
+        echo "An older version put the Dolphin plugin in a system folder. To remove it too (needs your password):"
         echo "  sudo rm $plugin_dir/protondrivesync.so"
     fi
     exit 0
@@ -223,6 +231,26 @@ if [ -x "$top/target/helper/proton-drive-events" ]; then
     with_helper=yes
     run install -m 755 "$top/target/helper/proton-drive-events" "$helper"
 fi
+# the Dolphin emblem plugin, for this user (no password): Plasma reads the
+# line in plasma-workspace/env at login, so Dolphin looks in this folder too
+plugin_changed=no
+if [ "$with_plugin" = yes ]; then
+    cmp -s "$top/target/plugin/protondrivesync.so" "$user_plugin" 2>/dev/null || plugin_changed=yes
+    run install -D -m 755 "$top/target/plugin/protondrivesync.so" "$user_plugin"
+    if [ "$mode" = dry ]; then
+        echo "  would write: $plasma_env"
+    else
+        mkdir -p "$(dirname "$plasma_env")"
+        cat > "$plasma_env" <<'ENV'
+# Written by the Proton Drive Sync installer, removed by its --uninstall.
+# Lets Dolphin find the sync emblem plugin in ~/.local/lib/qt6/plugins.
+case ":${QT_PLUGIN_PATH:-}:" in
+    *":$HOME/.local/lib/qt6/plugins:"*) ;;
+    *) export QT_PLUGIN_PATH="$HOME/.local/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}" ;;
+esac
+ENV
+    fi
+fi
 run gtk4-update-icon-cache -q -t -f "$share/icons/hicolor" 2>/dev/null || true
 # a running Plasma panel and menu only see icons in folders that existed when they started
 run gdbus emit --session --object-path /KIconLoader --signal org.kde.KIconLoader.iconChanged 0 >/dev/null 2>&1 || true
@@ -261,10 +289,13 @@ elif [ ! -x "$helper" ]; then
     echo "  events helper (helper/build.sh, see \"Changes at once\" in README.md) and run this again."
     [ ! -f "$top/PREBUILT" ] || echo "  (The helper is not in the download: it is built from Proton's source on your computer.)"
 fi
-if [ "$with_plugin" = yes ] && ! cmp -s "$top/target/plugin/protondrivesync.so" "$plugin_dir/protondrivesync.so" 2>/dev/null; then
+if [ "$with_plugin" = yes ] && [ "$plugin_changed" = yes ]; then
     echo
-    echo "One step needs your password: the Dolphin plugin that draws the sync emblems."
-    # (in quotes: the folder's path may have spaces)
-    echo "  sudo install -D -m 755 \"$top/target/plugin/protondrivesync.so\" \"$plugin_dir/protondrivesync.so\""
-    echo "Then close all Dolphin windows and open Dolphin again (windows that are open keep the plugin they started with)."
+    case ":${QT_PLUGIN_PATH:-}:" in
+        *":$user_plugins:"*)
+            echo "The sync emblems in Dolphin are updated: close all Dolphin windows and open Dolphin again." ;;
+        *)
+            echo "The sync emblems in Dolphin (the green checks) are installed. They appear after you log out"
+            echo "  and in again: Dolphin finds the plugin from your next login on." ;;
+    esac
 fi
