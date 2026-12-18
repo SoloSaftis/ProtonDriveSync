@@ -12,12 +12,6 @@ use std::path::{Path, PathBuf};
 pub const APP_ICON: &str = pds_core::APP_ID;
 const APP_ICON_SVG: &str = include_str!("../../../data/icons/apps/io.github.solosaftis.ProtonDriveSync.svg");
 
-/// A folder, in the app icon's purple (drawn for this project), for the
-/// folders in the window's lists: icon themes' folders differ a lot, and
-/// some follow a desktop accent color that GTK apps do not see.
-pub const FOLDER_ICON: &str = "protonsync-folder";
-const FOLDER_ICON_SVG: &str = include_str!("../../../data/icons/places/protonsync-folder.svg");
-
 const EMBLEMS: [(&str, &str); 4] = [
     ("emblem-protonsync-synced", include_str!("../../../data/icons/emblem-protonsync-synced.svg")),
     ("emblem-protonsync-syncing", include_str!("../../../data/icons/emblem-protonsync-syncing.svg")),
@@ -36,7 +30,11 @@ pub const TRASHED_ICON: &str = "protonsync-trash-symbolic";
 pub const HELP_ICON: &str = "protonsync-help-symbolic";
 /// A check mark: some icon themes have no `emblem-ok-symbolic`.
 pub const CHECK_ICON: &str = "protonsync-check-symbolic";
-const ACTIONS: [(&str, &str); 6] = [
+/// A plain outline folder in the text's color, for the folders in the
+/// window's lists (icon themes' folders differ a lot).
+pub const FOLDER_ICON: &str = "protonsync-folder-symbolic";
+const ACTIONS: [(&str, &str); 7] = [
+    (FOLDER_ICON, include_str!("../../../data/icons/actions/protonsync-folder-symbolic.svg")),
     (RENAMED_ICON, include_str!("../../../data/icons/actions/protonsync-rename-symbolic.svg")),
     (TRASHED_ICON, include_str!("../../../data/icons/actions/protonsync-trash-symbolic.svg")),
     (CHECK_ICON, include_str!("../../../data/icons/actions/protonsync-check-symbolic.svg")),
@@ -111,7 +109,7 @@ pub fn theme_dir() -> Option<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir())?;
     let root = runtime.join("proton-drive-sync/icons");
     let scalable = root.join("hicolor/scalable");
-    let mut files = vec![(scalable.join(format!("apps/{APP_ICON}.svg")), APP_ICON_SVG), (scalable.join(format!("apps/{FOLDER_ICON}.svg")), FOLDER_ICON_SVG)];
+    let mut files = vec![(scalable.join(format!("apps/{APP_ICON}.svg")), APP_ICON_SVG)];
     files.extend(EMBLEMS.iter().map(|(name, svg)| (scalable.join(format!("emblems/{name}.svg")), *svg)));
     files.extend(ACTIONS.iter().map(|(name, svg)| (scalable.join(format!("actions/{name}.svg")), *svg)));
     for (path, svg) in files {
