@@ -332,7 +332,7 @@ fn file_row(item: &recent::Item, columns: &Columns) -> gtk::ListBoxRow {
     let direction = gtk::Image::builder().icon_name(what_icon).tooltip_text(&what).css_classes(["dim-label"]).build();
     let done = gtk::Image::builder().icon_name(icons::CHECK_ICON).tooltip_text("Synced").css_classes(["pd-ok"]).build();
     let icon = if item.path.is_dir() {
-        gtk::Image::builder().icon_name("folder").pixel_size(20).build()
+        gtk::Image::builder().icon_name(icons::FOLDER_ICON).pixel_size(20).build()
     } else {
         gtk::Image::builder().gicon(&common::file_icon(&item.name())).pixel_size(20).build()
     };

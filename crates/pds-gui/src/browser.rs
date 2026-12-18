@@ -597,7 +597,7 @@ impl Browser {
                 .subtitle(glib::markup_escape_text(&details))
                 .title_lines(1)
                 .build();
-            let icon = if item.is_folder { gtk::Image::from_icon_name("folder") } else { gtk::Image::from_gicon(&common::file_icon(&item.name)) };
+            let icon = if item.is_folder { gtk::Image::from_icon_name(crate::icons::FOLDER_ICON) } else { gtk::Image::from_gicon(&common::file_icon(&item.name)) };
             icon.set_pixel_size(24);
             row.add_prefix(&icon);
             let status = with_status.then(|| {

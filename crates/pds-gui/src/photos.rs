@@ -826,7 +826,7 @@ impl Photos {
                 .subtitle(album.count.map(|n| count_text(n as usize, "photo", "photos")).unwrap_or_else(|| "Album".to_string()))
                 .activatable(true)
                 .build();
-            row.add_prefix(&gtk::Image::from_icon_name("folder-pictures"));
+            row.add_prefix(&gtk::Image::from_icon_name(crate::icons::FOLDER_ICON));
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             let (this, album) = (self.clone(), album.clone());
             row.connect_activated(move |_| this.go(View::Album(album.clone())));
