@@ -58,7 +58,8 @@ struct Options {
     height: Option<i32>,
     /// What to show first: one of `PAGES`' names
     /// (`photos:YYYY-MM-DD` opens the photos of that day, `sync:held` the
-    /// list of the files that wait for a decision).
+    /// list of the files that wait for a decision, `share:/my-files/ITEM`
+    /// the Share window of that item).
     page: Option<String>,
 }
 
@@ -389,10 +390,18 @@ fn build_window(app: &adw::Application, options: &Options) {
             files.open(folder);
         }
         Some(("sync", _)) => show_page("sync"),
+        Some(("share", _)) => {}
         _ => show_page(page),
     }
     if !(options.background && has_tray) {
         window.present();
+    }
+    if let Some(item) = page.strip_prefix("share:") {
+        // the Share window of an item of My files, over that page
+        show_page("files");
+        let (ctx, path) = (ctx.clone(), item.to_string());
+        let name = path.rsplit('/').next().unwrap_or_default().to_string();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || share::show(&ctx, &path, &name));
     }
     if page == "sync:held" {
         // (a dialog needs the window to be there)
@@ -435,7 +444,7 @@ fn main() -> glib::ExitCode {
             }
             other => {
                 eprintln!("proton-drive-sync-gui: unknown option {other}");
-                eprintln!("Options: --background  --no-tray  --page sync[:held]|computer|files[:/my-files/FOLDER]|photos[:YYYY-MM-DD]|shared|trash|settings|account|about|help  --screenshot FILE.png  --height PIXELS");
+                eprintln!("Options: --background  --no-tray  --page sync[:held]|computer|files[:/my-files/FOLDER]|photos[:YYYY-MM-DD]|share:/my-files/ITEM|shared|trash|settings|account|about|help  --screenshot FILE.png  --height PIXELS");
                 return glib::ExitCode::from(2);
             }
         }

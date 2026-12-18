@@ -16,7 +16,7 @@ can see it. It is kept current when that changes.
 | Events helper | `helper/` | The two commands, their test, the patch to Proton's CLI source and the build script: essentially all of it. Proton's own source, which the build downloads, is Proton's |
 | Documentation | `README.md`, this file | Essentially all of it |
 | Desktop entry, style sheet, status emblems and action icons | `data/` | All of it |
-| App icon | `data/icons/apps/` | All of it: a blue folder with a cloud, drawn for this project (not Proton's logo). The sizes there and the tray and status pictures are renders of it (`scripts/make-status-icons.py`) |
+| App icon | `data/icons/apps/` | All of it: a purple folder with a cloud, drawn for this project (not Proton's logo). The sizes there and the tray and status pictures are renders of it (`scripts/make-status-icons.py`) |
 | Screenshots | `assets/screenshots/` | Made by the app itself (`--screenshot`) from made-up demo data (`scripts/screenshots.sh`) |
 
 Parts are ported from VoxHash's

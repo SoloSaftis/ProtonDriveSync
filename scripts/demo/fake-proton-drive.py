@@ -5,6 +5,10 @@ on this computer instead of the real Drive, so pictures of the app show
 made-up files and a made-up account (you@example.com). Never use it for
 anything else: nothing here talks to Proton.
 
+Photos come from "photos.json" there (made by scripts/demo/make-demo-photos.py:
+drawn pictures, no real photos) and sharing from "sharing.json" (made-up
+people at example.com).
+
 DEMO_REMOTE is the folder that plays the Drive ("my-files" inside it is
 /my-files, "trash" holds trashed items). An item keeps its id when it is
 renamed or moved, as on the real Drive ("ids.json" there remembers the ids of
@@ -123,6 +127,35 @@ def merge(src, dst, overwrite):
     return 1
 
 
+def load(name, default):
+    try:
+        with open(os.path.join(REMOTE, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def photos():
+    return load("photos.json", {"photos": [], "albums": []})
+
+
+def photo_node(p):
+    size = os.path.getsize(os.path.join(REMOTE, "photos", p["file"]))
+    return {
+        "uid": p["uid"],
+        "type": "photo",
+        "name": {"ok": True, "value": p["name"]},
+        "captureTime": p["taken"],
+        "photo": {"captureTime": p["taken"]},
+        "activeRevision": {"claimedSize": size, "storageSize": size},
+    }
+
+
+def photo_by_path(rpath):
+    uid = segments(rpath)[-1]
+    return next((p for p in photos()["photos"] if p["uid"] == uid), None)
+
+
 def main(argv):
     args = [a for a in argv if a != "-j"]
     cmd = args[:2]
@@ -138,7 +171,7 @@ def main(argv):
             return 1
         print(json.dumps([node(os.path.join(path, n)) for n in sorted(os.listdir(path))]))
         return 0
-    if cmd == ["filesystem", "info"]:
+    if cmd == ["filesystem", "info"] and not args[2].startswith("/photos/"):
         path = local_of(args[2])
         if not os.path.exists(path):
             print("Node not found", file=sys.stderr)
@@ -183,8 +216,46 @@ def main(argv):
         os.rename(src, there)
         print(json.dumps([{"uid": uid, "ok": True}]))
         return 0
-    if cmd in (["photo", "timeline"], ["album", "list"], ["invitation", "list"], ["album", "photos"]):
+    if cmd == ["photo", "timeline"]:
+        print(json.dumps([{"uid": p["uid"], "captureTime": p["taken"]} for p in photos()["photos"]]))
+        return 0
+    if cmd == ["album", "list"]:
+        data = photos()
+        print(json.dumps([
+            {"uid": "album-" + a, "type": "album", "name": {"ok": True, "value": a}, "path": "/albums/" + a,
+             "photoCount": sum(1 for p in data["photos"] if a in p.get("albums", []))}
+            for a in data["albums"]
+        ]))
+        return 0
+    if cmd == ["album", "photos"]:
+        album = segments(args[-1])[-1]
+        print(json.dumps([photo_node(p) for p in photos()["photos"] if album in p.get("albums", [])]))
+        return 0
+    if cmd == ["filesystem", "info"] and args[2].startswith("/photos/"):
+        p = photo_by_path(args[2])
+        if not p:
+            print("Node not found", file=sys.stderr)
+            return 1
+        print(json.dumps(photo_node(p)))
+        return 0
+    if cmd == ["photo", "download"]:
+        rest = [a for a in args[2:] if a not in ("-c", "rename", "skip", "overwrite")]
+        dest, count = rest[-1], 0
+        for rpath in rest[:-1]:
+            p = photo_by_path(rpath)
+            if p:
+                shutil.copy2(os.path.join(REMOTE, "photos", p["file"]), os.path.join(dest, p["name"]))
+                count += 1
+        print(f"Transfer summary:\n  Downloaded: {count} items")
+        return 0
+    if cmd == ["invitation", "list"]:
         print("[]")
+        return 0
+    if cmd == ["sharing", "status"]:
+        info = load("sharing.json", {}).get(args[2])
+        print(json.dumps(info) if info else "undefined")
+        return 0
+    if cmd[:1] == ["sharing"]:
         return 0
     print("Command not available in the demo: " + " ".join(argv), file=sys.stderr)
     return 2

@@ -5,7 +5,7 @@
 # real engine so the Activity page has something to show: files fetched and
 # sent, a rename and a move.
 #
-#   scripts/screenshots.sh        needs a release build and gtk4-broadwayd
+#   scripts/screenshots.sh        needs a release build, gtk4-broadwayd and Pillow (python3-pil)
 set -eu
 
 top="$(cd "$(dirname "$0")/.." && pwd)"
@@ -45,6 +45,8 @@ file "$r/Projects/Website/style.css" 4K
 file "$r/Music/Demo track.flac" 31M
 file "$r/Taxes 2025.pdf" 640K
 file "$r/Inbox/Scan.pdf" 310K
+# drawn pictures for the Photos page, two albums, and made-up sharing
+DEMO_REMOTE="$demo/remote" python3 -I "$top/scripts/demo/make-demo-photos.py"
 l="$demo/home/ProtonDrive"
 file "$l/Recipes/Pancakes.md" 2K
 file "$l/Recipes/Lasagne.md" 3K
@@ -76,12 +78,13 @@ if ! pgrep -f "gtk4-broadwayd $display" >/dev/null; then
     started_broadway=$!
     sleep 1
 fi
-for page in sync:activity files:my-files account:account about:about; do
+today=$(date +%F)
+for page in sync:activity files:my-files account:account about:about photos:photos "photos:$today:photos-day" "share:/my-files/Pictures/Holiday 2026:share"; do
     env HOME="$demo/home" XDG_CONFIG_HOME="$demo/home/.config" XDG_DATA_HOME="$demo/home/.local/share" \
         XDG_CACHE_HOME="$demo/home/.cache" GDK_BACKEND=broadway BROADWAY_DISPLAY="$display" \
         PROTON_SYNC_CONFIG="$demo/config.json" PROTON_SYNC_STATE="$demo/state" \
-        "$top/target/release/proton-drive-sync-gui" --no-tray --page "${page%%:*}" \
-        --screenshot "$out/${page#*:}.png" --screenshot-delay 6
-    echo "saved $out/${page#*:}.png"
+        "$top/target/release/proton-drive-sync-gui" --no-tray --page "${page%:*}" \
+        --screenshot "$out/${page##*:}.png" --screenshot-delay 8
+    echo "saved $out/${page##*:}.png"
 done
 [ -z "$started_broadway" ] || kill "$started_broadway"
