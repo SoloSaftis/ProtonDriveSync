@@ -80,6 +80,11 @@ download, unpack, run the installer.
 <img src="assets/screenshots/account.png" alt="The Account page: signed in, storage used and the plan's size" width="410">
 </div>
 
+<div align="center">
+<img src="assets/screenshots/photos-day.png" alt="Photos: one day's photos as previews, each with a share and a download button" width="410">
+<img src="assets/screenshots/share.png" alt="The Share window: invite people by email, who has access, and the public link" width="410">
+</div>
+
 ## What's new
 
 December 2026:
