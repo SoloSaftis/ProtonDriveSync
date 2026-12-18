@@ -228,7 +228,7 @@ impl Browser {
         let (empty_title, empty_text) = if in_trash {
             ("Trash is empty", "Files you move to the trash appear here.")
         } else if in_shared {
-            ("Nothing shared with you", "Pending invitations from proton-drive invitation list appear here. Share your own files from My files.")
+            ("Nothing shared with you", "Files and folders others share with you, and invitations to them, appear here. To share your own, open an item's menu in My files and choose Share…")
         } else {
             ("This folder is empty", "Upload files, or put them in a synced folder.")
         };
@@ -730,6 +730,10 @@ impl Browser {
             add("Download", "folder-download-symbolic", {
                 let (b, it) = (b.clone(), it.clone());
                 Box::new(move || b.download(&it))
+            });
+            add("Share…", "emblem-shared-symbolic", {
+                let (b, it) = (b.clone(), it.clone());
+                Box::new(move || crate::share::show(&b.0.ctx, &it.path, &it.name))
             });
             add("Rename", "document-edit-symbolic", {
                 let (b, it) = (b.clone(), it.clone());

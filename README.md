@@ -59,9 +59,11 @@ download, unpack, run the installer.
   moved or put into the trash to follow the other side is listed too, with
   the name it had or the folder it came from.
 - **My files:** browse your Drive, with each item's sync state. Download,
-  upload, new folder, rename, move to trash.
+  upload, new folder, rename, move to trash, share.
 - **Photos:** your photo timeline by day and your albums, with previews.
-  Download or upload photos.
+  Download, upload or share photos and albums.
+- **Sharing:** invite people by email (can view or can edit), see who has
+  access and take it away, make a public link and copy it, or stop sharing.
 - **Shared with me:** what others share with you; accept or decline
   invitations.
 - **No waiting for lists:** a synced folder in My files, your photo timeline
@@ -82,6 +84,10 @@ download, unpack, run the installer.
 
 December 2026:
 
+- **Share from the app.** In My files, an item's menu has **Share…**; in
+  Photos, each photo and each open album has a share button. Invite people by
+  email, see who has access and take it away, make or remove a public link,
+  or stop sharing.
 - **The Dolphin emblems install themselves.** The green checks and the other
   sync emblems in Dolphin no longer need a `sudo` command: the installer puts
   the plugin in your own folder, and they appear after your next login. If
@@ -339,8 +345,8 @@ window. The helper is for 64-bit Intel and AMD computers.
 |---|---|
 | **Activity** | See what was synced and whether all is well. **Sync now**, **Pause sync** / **Resume sync**. Answer when files that are no longer on Drive wait for your decision. |
 | **My computer** | The folders you sync: add, change (direction, names to skip), stop syncing. Recent sync runs. |
-| **My files** | Browse Drive; download, upload, new folder, rename, move to trash. A folder you sync shows at once, with each item's sync state. |
-| **Photos** | Your photo timeline and albums; download and upload photos. The days show at once; a day's previews are made as you open it. |
+| **My files** | Browse Drive; download, upload, new folder, rename, move to trash, **Share…** (in an item's ⋯ menu). A folder you sync shows at once, with each item's sync state. |
+| **Photos** | Your photo timeline and albums; download, upload and share photos (the button on a preview) and albums (the button at the top of an open album). The days show at once; a day's previews are made as you open it. |
 | **Shared with me** | Files others share with you, and invitations to accept or decline. The list shows at once. |
 | **Trash** | Restore, delete permanently, empty the trash. |
 | **Settings** | How often to sync, syncing at once when something changes (and the events helper: turn on, sign in, turn off), notifications, tray icon at login, renames, moves and deletions (on or off, whether deleting here moves the file to Drive's trash, and how many files go to a trash without asking), the window's title bar, where downloads go, the CLI. |

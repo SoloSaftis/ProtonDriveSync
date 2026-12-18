@@ -438,6 +438,8 @@ struct Inner {
     back: gtk::Button,
     crumb: gtk::Label,
     download_all: gtk::Button,
+    /// Shares the album that is open.
+    share_album: gtk::Button,
     footer: gtk::Label,
     error: adw::StatusPage,
     sign_in: gtk::Button,
@@ -451,6 +453,7 @@ impl Photos {
         let back = common::icon_button("go-previous-symbolic", "Back");
         let crumb = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Start).build();
         let download_all = common::icon_button("folder-download-symbolic", "Download these photos");
+        let share_album = common::icon_button("emblem-shared-symbolic", "Share this album");
         let upload = common::icon_button("document-send-symbolic", "Upload photos");
         let refresh = common::icon_button("view-refresh-symbolic", "Refresh");
         let bar = gtk::Box::builder()
@@ -466,6 +469,7 @@ impl Photos {
         bar.append(&back);
         bar.append(&crumb);
         bar.append(&checking);
+        bar.append(&share_album);
         bar.append(&download_all);
         bar.append(&upload);
         bar.append(&refresh);
@@ -535,6 +539,7 @@ impl Photos {
             back,
             crumb,
             download_all,
+            share_album,
             footer,
             error,
             sign_in,
@@ -554,6 +559,14 @@ impl Photos {
         this.0.download_all.connect_clicked(move |_| {
             let photos = p.0.shown.borrow().clone();
             p.download(photos);
+        });
+        let p = this.clone();
+        this.0.share_album.connect_clicked(move |_| {
+            let album = match &*p.0.view.borrow() {
+                View::Album(album) => album.clone(),
+                _ => return,
+            };
+            crate::share::show(&p.0.ctx, &album.path, &album.name);
         });
         let p = this.clone();
         this.0.sign_in.connect_clicked(move |_| p.sign_in());
@@ -626,6 +639,7 @@ impl Photos {
         let view = inner.view.borrow().clone();
         inner.back.set_sensitive(!matches!(view, View::Root));
         inner.download_all.set_visible(!matches!(view, View::Root));
+        inner.share_album.set_visible(matches!(view, View::Album(_)));
         inner.crumb.set_text(&match &view {
             View::Root => "Photos".to_string(),
             View::Day(day) => format!("Photos › {}", day_label(*day)),
@@ -900,6 +914,16 @@ impl Photos {
             .css_classes(["osd", "circular", "pd-photo-download"])
             .build();
         frame.add_overlay(&download);
+        let share = gtk::Button::builder()
+            .icon_name("emblem-shared-symbolic")
+            .tooltip_text("Share")
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Start)
+            .margin_top(6)
+            .margin_start(6)
+            .css_classes(["osd", "circular", "pd-photo-download"])
+            .build();
+        frame.add_overlay(&share);
         let title = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::Middle).max_width_chars(20).css_classes(["pd-photo-name"]).build();
         let info = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(20).css_classes(["dim-label", "caption"]).build();
         let cell = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).tooltip_text("Click to open").build();
@@ -914,6 +938,11 @@ impl Photos {
             if let Some(photo) = photo {
                 this.download(vec![photo]);
             }
+        });
+        let (this, path) = (self.clone(), photo.path.clone());
+        share.connect_clicked(move |_| {
+            let name = this.0.shown.borrow().iter().find(|p| p.path == path).and_then(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "this photo".to_string());
+            crate::share::show(&this.0.ctx, &path, &name);
         });
         let tile = Tile { title, info, stack, picture, icon };
         tile.set_text(photo);

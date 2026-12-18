@@ -333,6 +333,93 @@ pub fn node_version(node: &Value) -> u64 {
 /// What the CLI answers for each item of a `move` or a `trash`:
 /// `[{"uid": …, "ok": true}]`, or `"ok": false` with the reason. Its exit
 /// status is 0 either way.
+/// What sharing an item can give: view it, or also change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareRole {
+    Viewer,
+    Editor,
+}
+
+impl ShareRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShareRole::Viewer => "viewer",
+            ShareRole::Editor => "editor",
+        }
+    }
+}
+
+/// One person an item is shared with, or invited to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharePerson {
+    pub email: String,
+    /// As Drive says it: viewer, editor, admin...
+    pub role: String,
+    /// Invited, and has not accepted yet.
+    pub pending: bool,
+}
+
+/// The item's public link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareLink {
+    pub url: String,
+    pub role: String,
+    /// When it stops working, as Drive says it; empty if never.
+    pub expires: String,
+    pub has_password: bool,
+}
+
+/// Who has access to an item, from `sharing status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShareInfo {
+    pub people: Vec<SharePerson>,
+    pub link: Option<ShareLink>,
+}
+
+impl ShareInfo {
+    /// Reads the answer of `sharing status -j`: `members`,
+    /// `protonInvitations`, `nonProtonInvitations` and `urlAccess` (or
+    /// nothing, for an item that is not shared).
+    pub fn from_value(value: &Value) -> ShareInfo {
+        let text = |v: &Value, keys: &[&str]| keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str)).unwrap_or("").to_string();
+        let role = |v: &Value| {
+            let role = text(v, &["role", "Role"]);
+            role.to_ascii_lowercase()
+        };
+        let mut people = Vec::new();
+        for (key, pending) in [("members", false), ("protonInvitations", true), ("nonProtonInvitations", true)] {
+            for entry in value.get(key).and_then(Value::as_array).into_iter().flatten() {
+                let email = text(entry, &["inviteeEmail", "email", "memberEmail"]);
+                if !email.is_empty() {
+                    people.push(SharePerson { email, role: role(entry), pending });
+                }
+            }
+        }
+        let link = value.get("urlAccess").or_else(|| value.get("publicLink")).filter(|v| v.is_object()).and_then(|v| {
+            let url = text(v, &["url", "publicUrl", "PublicUrl"]);
+            (!url.is_empty()).then(|| ShareLink {
+                url,
+                role: role(v),
+                expires: text(v, &["expirationTime", "expiration"]),
+                has_password: v.get("customPassword").is_some_and(|p| p.as_str().is_some_and(|p| !p.is_empty()) || p.as_bool() == Some(true)),
+            })
+        });
+        ShareInfo { people, link }
+    }
+
+    pub fn is_shared(&self) -> bool {
+        !self.people.is_empty() || self.link.is_some()
+    }
+}
+
+/// Whether `text` can be given to the CLI as one email address (and not be
+/// taken for an option).
+pub fn is_email(text: &str) -> bool {
+    !text.starts_with('-')
+        && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+        && text.split_once('@').is_some_and(|(user, host)| !user.is_empty() && host.contains('.') && !host.starts_with('.') && !host.ends_with('.') && !host.contains('@'))
+}
+
 fn item_result(value: Value) -> CliResult<()> {
     let Value::Array(items) = &value else {
         return Err(CliError::BadOutput(crate::util::truncate(&value.to_string(), 200)));
@@ -893,6 +980,48 @@ impl Cli {
         self.run_text(&["sharing", "leave", path]).map(drop)
     }
 
+    /// Who has access to an item of My files, and its public link.
+    pub fn sharing_status(&self, path: &str) -> CliResult<ShareInfo> {
+        Ok(ShareInfo::from_value(&self.run_json(&["sharing", "status", path])?))
+    }
+
+    /// Invites people by email with `role` (viewer or editor); Drive sends
+    /// them an email. Changes the role of those it is shared with already.
+    pub fn sharing_invite(&self, path: &str, emails: &[String], role: ShareRole) -> CliResult<()> {
+        let mut args: Vec<&str> = vec!["sharing", "invite", "-r", role.as_str()];
+        for email in emails {
+            if !is_email(email) {
+                return Err(CliError::Failed(format!("Not an email address: {email}")));
+            }
+            args.extend(["-u", email]);
+        }
+        args.push(path);
+        self.run_text(&args).map(drop)
+    }
+
+    /// Takes away one person's access, or their pending invitation.
+    pub fn sharing_remove(&self, path: &str, email: &str) -> CliResult<()> {
+        if !is_email(email) {
+            return Err(CliError::Failed(format!("Not an email address: {email}")));
+        }
+        self.run_text(&["sharing", "remove", "-e", email, path]).map(drop)
+    }
+
+    /// Stops sharing the item with everyone, the public link included.
+    pub fn sharing_stop(&self, path: &str) -> CliResult<()> {
+        self.run_text(&["sharing", "remove", "-a", path]).map(drop)
+    }
+
+    /// Makes (or changes) the item's public link: anyone with it can see the
+    /// item (or, as editor, change it).
+    pub fn sharing_set_url(&self, path: &str, role: ShareRole) -> CliResult<()> {
+        self.run_text(&["sharing", "set-url", "--role", role.as_str(), path]).map(drop)
+    }
+
+    pub fn sharing_remove_url(&self, path: &str) -> CliResult<()> {
+        self.run_text(&["sharing", "remove-url", path]).map(drop)
+    }
+
     pub fn logout(&self) -> CliResult<()> {
         self.run_text(&["auth", "logout"]).map(drop)
     }
@@ -1043,6 +1172,39 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sharing_status_is_read() {
+        use serde_json::json;
+        assert_eq!(ShareInfo::from_value(&Value::Null), ShareInfo::default());
+        assert!(!ShareInfo::from_value(&json!({"members": [], "protonInvitations": [], "nonProtonInvitations": []})).is_shared());
+        let info = ShareInfo::from_value(&json!({
+            "members": [{"uid": "m1", "inviteeEmail": "ann@proton.me", "role": "editor", "addedByEmail": "me@pm.me"}],
+            "protonInvitations": [{"uid": "i1", "inviteeEmail": "bo@proton.me", "role": "viewer"}],
+            "nonProtonInvitations": [{"uid": "x1", "inviteeEmail": "cy@example.com", "role": "Viewer"}],
+            "urlAccess": {"uid": "u1", "url": "https://drive.proton.me/urls/ABC#def", "role": "viewer", "expirationTime": "2027-01-01T00:00:00.000Z", "customPassword": "secret"}
+        }));
+        assert_eq!(info.people.len(), 3);
+        assert_eq!(info.people[0], SharePerson { email: "ann@proton.me".into(), role: "editor".into(), pending: false });
+        assert!(info.people[1].pending && info.people[2].pending);
+        assert_eq!(info.people[2].role, "viewer");
+        let link = info.link.unwrap();
+        assert_eq!(link.url, "https://drive.proton.me/urls/ABC#def");
+        assert!(link.has_password);
+        assert_eq!(link.expires, "2027-01-01T00:00:00.000Z");
+        let none = ShareInfo::from_value(&json!({"members": [], "urlAccess": null}));
+        assert!(none.link.is_none());
+    }
+
+    #[test]
+    fn only_real_email_addresses_are_given_to_the_cli() {
+        for good in ["a@b.c", "first.last+tag@proton.me"] {
+            assert!(is_email(good), "{good}");
+        }
+        for bad in ["", "-u@x.y", "a b@c.d", "a@b", "@b.c", "a@.b", "a@b.", "a@b@c.d", "plain", "a@b.c\n"] {
+            assert!(!is_email(bad), "{bad}");
+        }
+    }
+
     use super::*;
 
     #[test]

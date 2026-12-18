@@ -16,6 +16,7 @@ mod meter;
 mod pair_dialog;
 mod photos;
 mod settings;
+mod share;
 mod signin;
 mod sync_page;
 mod tray;
