@@ -353,6 +353,30 @@ window. The helper is for 64-bit Intel and AMD computers.
 | **Help** | Proton's guides, the log folder, and diagnostic info to copy into a bug report. |
 | **Your account** (bottom of the sidebar) | A menu with **Account and storage** (who is signed in, storage used, type your plan's size, sign out), **About**, Open Drive in the browser, Sign out and Quit. |
 
+**Photos** shows your photo timeline by day, newest first, and your albums.
+Open a day or an album to see its previews; click a photo to open it in your
+image viewer. Each preview has two buttons: **download** (top right) and
+**share** (top left). In an open day or album, the bar at the top downloads
+all of its photos, and in an album it also shares the whole album. **Upload**
+adds photos from your computer to the timeline.
+
+**Sharing** works the same from My files (an item's ⋯ menu → **Share…**), a
+photo and an album. The Share window has:
+
+- **Invite people:** type one or more email addresses (separated by commas),
+  pick *Can view* or *Can edit*, and click **Invite**. Proton emails them the
+  invitation; people without a Proton account can make a free one to open it.
+- **Who has access:** everyone it is shared with, and invitations not
+  accepted yet. The bin button takes access away (or withdraws the
+  invitation).
+- **Public link:** **Create link** makes a link anyone can open without an
+  account, view only or with editing. Copy it with the copy button; the bin
+  button removes it and the link stops working.
+- **Stop sharing:** takes access away from everyone and removes the link,
+  after asking. The item itself stays in your Drive.
+
+What others share with you is on the **Shared with me** page.
+
 **The tray icon** shows the state as a badge on the icon (a green check when
 everything is synced). Its menu opens the window or the synced folder, and
 has Sync now, Pause syncing (Resume syncing while paused) and Quit. Closing
@@ -854,6 +878,11 @@ their previews: the previews are kept, the downloaded photos up to 2 GB (the
 oldest are removed first). Your Proton login is kept by Proton's CLI, not
 by this app; the helper's own session is kept in your system keyring, and its
 cache and log in folders named `proton-drive-sync-events`.
+
+Sharing happens only when you click Invite or Create link, and goes through
+Proton's CLI like everything else: Proton sends the invitations, and a public
+link is Proton's own `drive.proton.me` link, end-to-end encrypted as when you
+share from Proton's website. The app keeps no list of what you shared.
 
 ## For developers
 
